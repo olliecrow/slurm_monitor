@@ -1437,3 +1437,49 @@ func BenchmarkViewLargeQueue(b *testing.B) {
 		_ = m.View()
 	}
 }
+
+func TestModelLifecycleHelpersAndFormattingEdgeCases(t *testing.T) {
+	updates := make(chan monitor.Update, 1)
+	m := NewModel(Options{Source: "local", NoColor: true, Updates: updates})
+	if m.Init() == nil {
+		t.Fatal("expected non-nil Init cmd")
+	}
+	if got := m.View(); got != "initializing..." {
+		t.Fatalf("expected initializing... before WindowSizeMsg, got %q", got)
+	}
+
+	updates <- monitor.Update{State: monitor.StateConnected}
+	msg := waitForUpdate(updates)()
+	if _, ok := msg.(updateMsg); !ok {
+		t.Fatalf("expected updateMsg, got %T", msg)
+	}
+	close(updates)
+	if _, ok := waitForUpdate(updates)().(channelClosedMsg); !ok {
+		t.Fatal("expected channelClosedMsg on closed channel")
+	}
+
+	t1 := time.Date(2026, 2, 25, 10, 0, 1, 0, time.UTC)
+	next, cmd := m.Update(tickMsg{now: t1})
+	m2 := next.(Model)
+	if cmd == nil || !m2.now.Equal(t1) || m2.pulseIndex != 1 {
+		t.Fatalf("unexpected tickMsg transition: now=%v pulse=%d cmd=%v", m2.now, m2.pulseIndex, cmd)
+	}
+
+	if got := formatCount(-12345); got != "-12,345" {
+		t.Fatalf("formatCount(-12345)=%q", got)
+	}
+	for _, tc := range []struct {
+		d    time.Duration
+		want string
+	}{
+		{-time.Second, "<1s"},
+		{500 * time.Millisecond, "<1s"},
+		{12 * time.Second, "12s"},
+		{90 * time.Second, "1m30s"},
+		{2*time.Hour + 5*time.Minute, "2h5m"},
+	} {
+		if got := humanDuration(tc.d); got != tc.want {
+			t.Errorf("humanDuration(%v)=%q want %q", tc.d, got, tc.want)
+		}
+	}
+}

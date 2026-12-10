@@ -33,10 +33,11 @@ Or build from a cloned repository.
 go build ./cmd/slurm-monitor
 ```
 
-Show help.
+Show help or version.
 
 ```bash
 go run ./cmd/slurm-monitor --help
+go run ./cmd/slurm-monitor --version
 ```
 
 Install shell tab completion.
@@ -51,11 +52,12 @@ mkdir -p ~/.zsh/completions
 go run ./cmd/slurm-monitor completion zsh > ~/.zsh/completions/_slurm-monitor
 ```
 
-Run doctor preflight checks.
+Run doctor preflight checks (supports `--json` for structured diagnostics).
 
 ```bash
 go run ./cmd/slurm-monitor doctor
 go run ./cmd/slurm-monitor doctor cluster_alias
+go run ./cmd/slurm-monitor doctor --json cluster_alias
 ```
 
 Preview the execution plan without running commands.
@@ -78,17 +80,25 @@ go run ./cmd/slurm-monitor cluster_alias
 go run ./cmd/slurm-monitor user@cluster.example.org
 ```
 
-Run one-shot collection.
+Run one-shot collection (text or structured JSON, with optional row limit and client-side scope filters).
 
 ```bash
 go run ./cmd/slurm-monitor --once cluster_alias
+go run ./cmd/slurm-monitor --once --json cluster_alias
+go run ./cmd/slurm-monitor --once --limit 25 --partition gpu --user alice cluster_alias
 ```
 
-`--once` prints queue job and resource totals, available CPU and GPU capacity, and up to 10 rows from each sorted partition, user, pending-reason, and grouped-job list. Queue counts include each array task. The job list groups tasks only when root job, user, partition, state, and pending reason match.
+`--once` runs a single non-retrying pass honoring `--command-timeout` directly (with no 2-minute cap). In text mode it prints queue job and resource totals, available CPU and GPU capacity, and up to 10 rows (customizable with `--limit N`, `0` = unlimited) from each sorted partition, user, pending-reason, and grouped-job list. With `--json` it emits schema v1 JSON containing all rows by default (or capped with `shown`/`total` when `--limit N` is set). Queue counts include each array task. The job list groups tasks only when root job, user, partition, state, and pending reason match.
 
 ## Keys
 
-Press `q` or Ctrl+C to exit and restore the terminal.
+All TUI keys are strictly read-only:
+
+- `q` or `Ctrl+C`: quit and restore the terminal
+- `r`: trigger an immediate refresh poll
+- `p` or `Space`: pause or resume display updates (buffering newer snapshots until unpaused)
+- `c`: toggle compact / expanded layout
+- `?` / `Esc`: toggle or close the help and status legend overlay
 
 ## Common options
 
@@ -100,10 +110,15 @@ Flags work before or after the target. SSH path flags expand `~/`.
 - `--ssh-config <path>`
 - `--identity-file <path>`
 - `--port <int>`
+- `--partition <list>` comma-separated client-side partition filter (never interpolated into remote commands)
+- `--user <list>` comma-separated client-side user filter (never interpolated into remote commands)
 - `--compact`
 - `--no-color`
-- `--once`
+- `--once` single-shot snapshot collection (fails fast without startup retries)
+- `--json` emit structured JSON output (supported with `--once` and `doctor`)
+- `--limit <int>` maximum rows per section in `--once` output (`0` = unlimited; default `10` for text, unlimited for JSON)
 - `--duration <duration>` cleanly stops the monitor at its deadline, including during transient startup retries
+- `--version` print build version information and exit
 
 ## Limitations
 

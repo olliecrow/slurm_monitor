@@ -622,3 +622,58 @@ func TestOnceOutputIncludesActiveFilterSummary(t *testing.T) {
 		t.Fatalf("unexpected filters key for unfiltered JSON:\n%s", jsonBuf.String())
 	}
 }
+
+func TestBuildTransportAndRunDispatch(t *testing.T) {
+	localTr, err := buildTransport(config.Config{Mode: config.ModeLocal})
+	if err != nil || localTr.Describe() != "local" {
+		t.Fatalf("expected local transport, got %v err=%v", localTr, err)
+	}
+	remoteTr, err := buildTransport(config.Config{Mode: config.ModeRemote, Target: "cluster.example.org"})
+	if err != nil || !strings.Contains(remoteTr.Describe(), "cluster.example.org") {
+		t.Fatalf("expected ssh transport, got %v err=%v", remoteTr, err)
+	}
+	if _, err := buildTransport(config.Config{Mode: config.Mode("bogus")}); err == nil {
+		t.Fatal("expected unsupported mode error")
+	}
+	if err := Run(config.Config{Command: config.Command("bogus")}); err == nil {
+		t.Fatal("expected unsupported command error")
+	}
+}
+
+func TestCheckSlurmAvailabilityTimeoutAndEmptyMissingMarker(t *testing.T) {
+	timeoutTr := fakeTransport{
+		err: &transport.RunError{Timeout: true, Err: context.DeadlineExceeded},
+	}
+	if err := checkSlurmAvailability(context.Background(), timeoutTr, time.Second); err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("expected timeout error message, got %v", err)
+	}
+
+	emptyMarkerTr := fakeTransport{
+		result: transport.RunResult{Stdout: "no marker"},
+		err:    &transport.RunError{ExitCode: 7, Err: errors.New("exit 7")},
+	}
+	if err := checkSlurmAvailability(context.Background(), emptyMarkerTr, time.Second); err == nil || !strings.Contains(err.Error(), "without a missing-command list") {
+		t.Fatalf("expected missing-command-list error, got %v", err)
+	}
+}
+
+func TestResolveOnceLimitAndDoctorLatencyFormatting(t *testing.T) {
+	if got := resolveOnceLimit(config.Config{Once: true}); got != defaultOnceTextLimit {
+		t.Fatalf("default text limit=%d", got)
+	}
+	if got := resolveOnceLimit(config.Config{Once: true, JSON: true}); got != 0 {
+		t.Fatalf("default JSON limit=%d", got)
+	}
+	if got := resolveOnceLimit(config.Config{Once: true, Limit: 0, LimitSet: true}); got != 0 {
+		t.Fatalf("explicit 0 limit=%d", got)
+	}
+	if got := formatDoctorLatency(-time.Second); got != "0s" {
+		t.Fatalf("negative latency=%q", got)
+	}
+	if got := formatDoctorLatency(250 * time.Microsecond); !strings.Contains(got, "µs") && !strings.Contains(got, "us") {
+		t.Fatalf("sub-ms latency=%q", got)
+	}
+	if got := formatDoctorLatency(15 * time.Millisecond); got != "15ms" {
+		t.Fatalf("ms latency=%q", got)
+	}
+}

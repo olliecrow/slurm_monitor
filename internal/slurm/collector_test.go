@@ -369,3 +369,45 @@ func splitShellSegments(cmd string) []string {
 	}
 	return out
 }
+
+func TestCollectorCollectErrorPaths(t *testing.T) {
+	// Transport error.
+	c1 := NewCollector(&probeCountingTransport{
+		runFn: func(context.Context, string) (transport.RunResult, error) {
+			return transport.RunResult{}, context.DeadlineExceeded
+		},
+	}, time.Second)
+	if _, err := c1.Collect(context.Background()); err == nil || !strings.Contains(err.Error(), "collect snapshot") {
+		t.Fatalf("expected transport error, got %v", err)
+	}
+
+	// Missing markers error.
+	c2 := NewCollector(&probeCountingTransport{
+		runFn: func(context.Context, string) (transport.RunResult, error) {
+			return transport.RunResult{Stdout: "bad output"}, nil
+		},
+	}, time.Second)
+	if _, err := c2.Collect(context.Background()); err == nil || !strings.Contains(err.Error(), "begin marker missing") {
+		t.Fatalf("expected begin marker error, got %v", err)
+	}
+
+	// Malformed node line error.
+	c3 := NewCollector(&probeCountingTransport{
+		runFn: func(context.Context, string) (transport.RunResult, error) {
+			return transport.RunResult{Stdout: "__SLURM_MONITOR_BEGIN__\nState=IDLE\n__SLURM_MONITOR_SPLIT__\n"}, nil
+		},
+	}, time.Second)
+	if _, err := c3.Collect(context.Background()); err == nil || !strings.Contains(err.Error(), "parse available resources") {
+		t.Fatalf("expected node parse error, got %v", err)
+	}
+
+	// Malformed queue line error.
+	c4 := NewCollector(&probeCountingTransport{
+		runFn: func(context.Context, string) (transport.RunResult, error) {
+			return transport.RunResult{Stdout: "__SLURM_MONITOR_BEGIN__\nNo nodes in the system\n__SLURM_MONITOR_SPLIT__\n1001|RUNNING\n"}, nil
+		},
+	}, time.Second)
+	if _, err := c4.Collect(context.Background()); err == nil || !strings.Contains(err.Error(), "parse queue") {
+		t.Fatalf("expected queue parse error, got %v", err)
+	}
+}

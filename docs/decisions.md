@@ -36,7 +36,7 @@ References: `internal/slurm/collector.go`, `docs/spec.md`, `docs/security.md`.
 
 Invalid arguments, missing capabilities, permanent SSH/auth/configuration failures, shell-contract failures, and parser-contract failures require operator or code changes. Retrying them indefinitely hides the real problem.
 
-The monitor retries transient transport failures. During recovery, it keeps the last good snapshot visible and marks it stale. Startup and runtime retries continue until the operator quits or `--duration` expires.
+The monitor retries transient transport failures with bounded jittered exponential backoff (`monitor.BackoffDelay`). During recovery, it keeps the last good snapshot visible and marks it stale (`(stale)` with failure count `#N`). Startup and runtime retries in live monitor mode continue until the operator quits or `--duration` expires; `--once` runs a single pass without startup retry and honors `--command-timeout` directly.
 
 Enforcement: typed missing-command errors and transport classification decide whether to retry. Retryable failures use bounded exponential backoff. Permanent runtime failures leave the TUI disconnected until exit.
 
@@ -46,7 +46,7 @@ References: `internal/app/app.go`, `internal/monitor/monitor.go`, `internal/tran
 
 Collapsed job-array rows undercount schedulable work. `squeue -r` expands tasks so queue, partition, and user job counts reflect task granularity.
 
-CPU/GPU resource totals come from `tres-alloc`, which is the Slurm field for allocated or requested TRES. Some pending rows omit TRES detail, so the collector may use cached `scontrol show job` data for the affected root job. That fallback is limited to four probes per collection and one shared command-timeout budget so missing detail cannot create an unbounded poll.
+CPU totals come from `NumCPUs`, and GPU totals come from `tres-alloc`, which is the Slurm field for allocated or requested TRES. Some pending rows omit GPU TRES detail, so the collector may run one batched `scontrol show job -o` query for up to four affected root jobs per collection within a single command-timeout budget, caching results and cooling down failed probes so missing detail cannot create an unbounded poll or starve other pending roots. Optional `--partition` and `--user` filters apply strictly client-side after collection and scope both displayed summaries and pending GPU probes without modifying the fixed remote Slurm commands.
 
 Current availability comes from one node query, not queue subtraction. Nodes are deduplicated before aggregation. CPU availability uses `CPUEfctv` when present and otherwise `CPUTot`, less `CPUAlloc`. GPU availability uses configured TRES less allocated TRES, with node GRES fields as a compatibility fallback. Only `IDLE` and `MIXED` nodes without blocking state flags contribute. This prevents down, drained, reserved, powered-down, and other unavailable capacity from appearing free. These totals describe cluster-wide schedulable capacity, but placement constraints can still prevent a specific job from using it.
 
@@ -54,9 +54,9 @@ Enforcement: the collector command includes read-only node data, `squeue -r`, an
 
 References: `internal/slurm/collector.go`, `internal/slurm/collector_test.go`, `internal/slurm/parse.go`.
 
-## Keep the TUI non-interactive and within the terminal viewport
+## Keep the TUI strictly read-only and within the terminal viewport
 
-The display has queue summary, partition, user, and pending-reason sections. A frame encloses only the dashboard content. Unused height stays blank above the pinned footer. Active detail sections take turns receiving each available row.
+The display has queue summary, partition, user, and pending-reason sections, plus strictly read-only view controls (`r` immediate refresh, `p`/`Space` pause/resume, `c` compact toggle, `?`/`Esc` help overlay, `q`/`Ctrl+C` quit) that never alter Slurm state. A frame encloses only the dashboard content. Unused height stays blank above the pinned footer. Active detail sections take turns receiving each available row.
 
 The interactive display omits individual jobs because those rows churn on busy clusters. Partition, user, and pending-reason totals show scheduler pressure. The `--once` report keeps grouped root jobs for detailed diagnostics. Partitions sort by pending pressure before current load. Pending reasons sort by GPU demand, CPU demand, then task count.
 
@@ -72,7 +72,7 @@ The header distinguishes initial loading, connected operation, transient recover
 
 Enforcement: one render path handles normal and compact layouts. Sort functions use fixed tie-breakers. Viewport tests cover resizing, round-robin detail row allocation, shown and hidden row counts, and footer placement.
 
-References: `internal/slurm/summary_sort.go`, `internal/tui/model.go`, `internal/tui/model_test.go`, `docs/spec.md`.
+References: `internal/slurm/summary_sort.go`, `internal/tui/model.go`, `internal/tui/layout.go`, `internal/tui/tables.go`, `internal/tui/format.go`, `internal/tui/model_test.go`, `docs/spec.md`.
 
 ## Show CPU-job and GPU-job splits directly
 
@@ -90,7 +90,7 @@ References: `internal/slurm/types.go`, `internal/slurm/user_sort.go`, `internal/
 
 Operators may need to understand behavior without opening repository documentation. `--help` therefore describes modes, flags, retry behavior, authentication, and examples.
 
-`doctor` performs one non-mutating capability pass. `dry-run` prints the resolved execution plan without invoking local or remote commands. `completion` emits static Bash or Zsh completion text.
+`doctor` performs one non-mutating capability and smoke-snapshot pass (supporting `--json`, identity-file permission checks, and timeout-ratio warnings). `dry-run` prints the resolved execution plan without invoking local or remote commands. `completion` emits dynamically generated Bash or Zsh completion scripts derived from `config.FlagNames()`. `--version` prints Go build metadata.
 
 Enforcement: command parsing and output tests keep helper behavior aligned with the main CLI.
 

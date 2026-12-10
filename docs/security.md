@@ -38,4 +38,7 @@
 
 ## Runtime safety
 - The monitor never changes Slurm state.
-- The command allowlist contains read-only Slurm queries and the shell wrappers needed to run them.
+- The command allowlist contains read-only Slurm queries (`squeue` and `scontrol show`) and the shell wrappers needed to run them.
+- Client-side scope filters (`--partition`, `--user`) are never interpolated into local or remote shell commands.
+- Command output buffers are bounded (`64 MiB` stdout cap, `64 KiB` stderr tail) and stale SSH control masters are reset automatically on transport errors.
+- `doctor` rejects overly permissive `--identity-file` modes (requiring `0600` or `0400`).

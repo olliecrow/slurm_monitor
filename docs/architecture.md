@@ -22,11 +22,11 @@ CLI -> Mode Resolver -> Transport -> Slurm Collectors -> Snapshot Model -> TUI V
 ### 1) CLI/bootstrap
 The CLI layer:
 
-- parse flags and target
-- provide contextual help/usage output (`-h`/`--help`)
+- parse flags and target (including `--once`, `--json`, `--limit`, `--partition`, `--user`, and `--version`)
+- provide contextual help/usage output (`-h`/`--help`) and dynamically derived shell completions (`completion [bash|zsh]`)
 - choose local vs remote mode
-- run capability checks (`squeue`, `scontrol`)
-- initialize TUI and background pollers
+- run capability checks (`squeue`, `scontrol`) — single-shot for `--once`, jittered backoff for live monitor mode
+- initialize TUI and background pollers with immediate-refresh signaling (`RefreshCh`)
 
 ### 2) Transport abstraction
 The transport interface is:
@@ -44,8 +44,9 @@ Two implementations satisfy it:
 - supports custom ssh config and identity file flags
 - control sockets use a short per-user directory name, owned by the user with mode 0700; unsafe directories and paths over the 104-byte socket limit disable tool-managed multiplexing
 - applies connect timeout and command timeout; a local timeout kills the command process group, and SSH inherited output pipes close within 2 seconds after cancellation
+- bounds captured output memory (`64 MiB` stdout cap, `64 KiB` ring-buffered stderr tail) so runaway output cannot exhaust host memory
 - classifies failures into retryable vs fatal
-- uses OpenSSH connection multiplexing (`ControlMaster` and `ControlPersist`) to reduce poll latency
+- uses OpenSSH connection multiplexing (`ControlMaster` and `ControlPersist`) to reduce poll latency and automatically resets stale control masters (`ssh -O exit`) on transport/control-socket errors
 - uses `ServerAlive*` and `TCPKeepAlive` to detect broken connections and `ConnectionAttempts` to retry connection setup
 - uses POSIX `sh -lc` on the target rather than assuming `bash`.
 
@@ -61,9 +62,10 @@ Collectors build these typed parts of a `Snapshot`:
 
 Each poll:
 
-- one combined read-only `scontrol show nodes --oneliner` and `squeue -r` command per poll tick, using node state/capacity plus queue `tres-alloc` and pending reason data
+- one combined read-only `scontrol show nodes --oneliner` and `squeue -r` command per poll tick, reading node state/capacity, `NumCPUs` for CPU totals, `tres-alloc` for GPU totals, and pending reasons (normalized for CRLF)
 - ignores login-profile output before the collector begin marker
-- at most four cached `scontrol show job` fallback probes per tick, within one command-timeout budget, and only when a pending row omits TRES details
+- applies optional `--partition` and `--user` `ScopeFilter` strictly client-side (never interpolating user flags into remote shell commands)
+- at most four cached `scontrol show job -o` fallback probes per tick executed as one batched shell loop within a single command-timeout budget, only for matching pending rows that omit GPU TRES details, with per-root cooldowns to prevent starvation
 - parsers accept missing optional metrics
 - parse errors identify the row and failed field
 
@@ -77,11 +79,12 @@ Snapshot aggregation:
 - group matching array tasks by root job, user, partition, state, and pending reason so the `--once` job list has one row per group
 
 ### 5) TUI runtime
-The TUI runtime:
+The TUI runtime (split across `model.go`, `layout.go`, `tables.go`, and `format.go`):
 
-- stores the latest snapshot, connection state, error text, and staleness age
-- selects a layout for the current terminal size
-- allocates section rows from the terminal height in round-robin order
+- stores the latest snapshot (pre-sorted once on receipt), connection state, consecutive failure count, error text, staleness age, and pause buffer (`pendingSnapshot`)
+- selects a layout for the current terminal size and computes grid column widths once per frame
+- allocates section rows from the terminal height in round-robin order and emits the viewport clip marker on extreme tiny terminals
+- handles strictly read-only view controls (`r` immediate refresh via `RefreshCh`, `p`/`Space` pause/resume, `c` compact toggle, `?`/`Esc` help overlay, `q`/`Ctrl+C` quit)
 - updates the clock and status once per second, independently of Slurm polling
 
 The runtime uses:
@@ -125,8 +128,8 @@ Slurm controller, communication, and standby failures, and temporary DNS failure
 ### Capability detection
 - startup probe checks required commands in selected context
 - startup probe uses `sh -lc` in both local and remote modes.
-- startup probe retries transient transport failures with backoff; missing-command and permanent SSH/config/shell failures remain fatal.
-- `doctor` runs a single non-mutating probe pass and reports pass/fail without entering the monitor loop.
+- startup probe retries transient transport failures with jittered exponential backoff in live monitor mode (single-shot fail-fast for `--once`); missing-command and permanent SSH/config/shell failures remain fatal.
+- `doctor` runs a single non-mutating probe pass (including identity-file permission checks, timeout ratio warnings, and one bounded snapshot smoke check) and reports text or `--json` pass/fail without entering the monitor loop.
 - `dry-run` prints planned stages and executes no transport commands.
 
 ## Data collection strategy
@@ -135,8 +138,8 @@ Slurm controller, communication, and standby failures, and temporary DNS failure
 The collector runs these read-only Slurm queries:
 
 - available CPU/GPU capacity from deduplicated `scontrol show nodes --oneliner` rows; count unallocated capacity only on schedulable `IDLE` or `MIXED` nodes without blocking flags
-- queue job counts, resource totals, and pending reasons from `squeue -h -r -O ... tres-alloc ... Reason ...` so job arrays are counted at task granularity and CPU/GPU totals come from Slurm's documented TRES data
-- bounded `scontrol show job -o` fallback probes only when pending rows omit TRES details
+- queue job counts, resource totals, and pending reasons from `squeue -h -r -O ... NumCPUs ... tres-alloc ... Reason ...` so job arrays are counted at task granularity, CPU totals come from `NumCPUs`, and GPU totals come from `tres-alloc`
+- batched `scontrol show job -o` fallback probes (at most 4 roots per tick) only when pending rows omit GPU TRES details
 
 Optional metrics:
 - pending GPU demand can require the bounded job-detail fallback when a cluster omits TRES data from pending `squeue` rows.

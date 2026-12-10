@@ -426,3 +426,33 @@ func TestLoopRefreshChWakesRefreshAndBackoffAndPreservesConsecutiveFailures(t *t
 	for range updates {
 	}
 }
+
+func TestLoopDefaultsAndClosedRefreshChannel(t *testing.T) {
+	loop := NewLoop(&fakeCollector{}, 0)
+	if loop.Refresh != defaultRefresh {
+		t.Fatalf("expected default refresh %v, got %v", defaultRefresh, loop.Refresh)
+	}
+	base, maxDelay := (&Loop{BaseBackoff: 0, MaxBackoff: 0}).normalizedBackoff()
+	if base != defaultBaseBackoff || maxDelay != defaultMaxBackoff {
+		t.Fatalf("unexpected default backoff bounds: %v, %v", base, maxDelay)
+	}
+	base, maxDelay = (&Loop{BaseBackoff: 5 * time.Second, MaxBackoff: 1 * time.Second}).normalizedBackoff()
+	if base != 5*time.Second || maxDelay != 5*time.Second {
+		t.Fatalf("expected maxDelay clamped to base, got %v, %v", base, maxDelay)
+	}
+
+	closedRefresh := make(chan struct{})
+	close(closedRefresh)
+	if !waitOrRefresh(context.Background(), 5*time.Millisecond, closedRefresh) {
+		t.Fatal("expected waitOrRefresh with closed refresh channel to wait for timer and return true")
+	}
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if waitOrRefresh(canceledCtx, time.Second, closedRefresh) {
+		t.Fatal("expected canceled waitOrRefresh to return false")
+	}
+	if sendUpdate(canceledCtx, make(chan Update), Update{}) {
+		t.Fatal("expected canceled sendUpdate to return false")
+	}
+}

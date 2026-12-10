@@ -342,3 +342,21 @@ func TestParseArgsVersionRequestedAndFlagNames(t *testing.T) {
 		}
 	}
 }
+
+func TestParseArgsMonitorSubcommandAndDurationBounds(t *testing.T) {
+	cfg, err := ParseArgs([]string{"monitor", "cluster_alias"})
+	if err != nil || cfg.Command != CommandMonitor || cfg.Target != "cluster_alias" {
+		t.Fatalf("unexpected monitor subcommand parse: cfg=%+v err=%v", cfg, err)
+	}
+	badArgs := [][]string{
+		{"--refresh", "0s"},
+		{"--connect-timeout", "0s"},
+		{"--command-timeout", "-1s"},
+		{"--duration", "-5s"},
+	}
+	for _, args := range badArgs {
+		if _, err := ParseArgs(args); err == nil {
+			t.Errorf("ParseArgs(%v) expected error", args)
+		}
+	}
+}
