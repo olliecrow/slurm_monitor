@@ -197,3 +197,48 @@ func TestInterspersedFlagsAndTargetValidation(t *testing.T) {
 		t.Fatal("home paths not resolved")
 	}
 }
+
+func TestParseArgsRejectsEmptyPositionalTarget(t *testing.T) {
+	cases := [][]string{
+		{""},
+		{"--", ""},
+		{"doctor", ""},
+		{"dry-run", ""},
+		{"--once", ""},
+	}
+	for _, args := range cases {
+		cfg, err := ParseArgs(args)
+		if err == nil {
+			t.Fatalf("expected error for empty target %q, got mode=%s target=%q", args, cfg.Mode, cfg.Target)
+		}
+	}
+}
+
+func TestParseArgsRejectsControlCharsInSSHPaths(t *testing.T) {
+	badPaths := []string{
+		"/tmp/cfg\n",
+		"/tmp/cfg\r",
+		"/tmp/cfg\x1b[31m",
+		"/tmp/cfg\x00",
+		"/tmp/cfg\x7f",
+		"/tmp/cfg\t",
+		"~/cfg\n",
+		"~/a\x1b/..",
+	}
+	for _, bad := range badPaths {
+		if _, err := ParseArgs([]string{"host", "--ssh-config", bad}); err == nil {
+			t.Errorf("expected --ssh-config %q to be rejected", bad)
+		}
+		if _, err := ParseArgs([]string{"host", "--identity-file", bad}); err == nil {
+			t.Errorf("expected --identity-file %q to be rejected", bad)
+		}
+	}
+
+	cfg, err := ParseArgs([]string{"host", "--ssh-config", "/tmp/my config", "--identity-file", "/tmp/my key"})
+	if err != nil {
+		t.Fatalf("expected ordinary spaces in SSH paths to be accepted, got %v", err)
+	}
+	if cfg.SSHConfig != "/tmp/my config" || cfg.IdentityFile != "/tmp/my key" {
+		t.Fatalf("unexpected paths: config=%q identity=%q", cfg.SSHConfig, cfg.IdentityFile)
+	}
+}

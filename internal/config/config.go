@@ -174,7 +174,7 @@ func ParseArgs(args []string) (Config, error) {
 	}
 	if len(pos) == 1 {
 		cfg.Target = pos[0]
-		if strings.HasPrefix(cfg.Target, "-") || strings.ContainsFunc(cfg.Target, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) {
+		if cfg.Target == "" || strings.HasPrefix(cfg.Target, "-") || strings.ContainsFunc(cfg.Target, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) {
 			return Config{}, fmt.Errorf("invalid SSH target")
 		}
 	}
@@ -207,8 +207,21 @@ func ParseArgs(args []string) (Config, error) {
 		}
 	}
 
+	if strings.ContainsFunc(cfg.SSHConfig, unicode.IsControl) {
+		return Config{}, fmt.Errorf("--ssh-config must not contain control characters")
+	}
+	if strings.ContainsFunc(cfg.IdentityFile, unicode.IsControl) {
+		return Config{}, fmt.Errorf("--identity-file must not contain control characters")
+	}
+
 	cfg.SSHConfig = resolveHomePath(cfg.SSHConfig)
 	cfg.IdentityFile = resolveHomePath(cfg.IdentityFile)
+	if strings.ContainsFunc(cfg.SSHConfig, unicode.IsControl) {
+		return Config{}, fmt.Errorf("--ssh-config must not contain control characters")
+	}
+	if strings.ContainsFunc(cfg.IdentityFile, unicode.IsControl) {
+		return Config{}, fmt.Errorf("--identity-file must not contain control characters")
+	}
 	return cfg, nil
 }
 

@@ -7,7 +7,6 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"strings"
 	"time"
 
 	"github.com/olliecrow/slurm_monitor/internal/config"
@@ -22,7 +21,7 @@ type doctorCheck struct {
 
 type doctorDeps struct {
 	lookPath          func(string) (string, error)
-	stat              func(string) (os.FileInfo, error)
+	open              func(string) (*os.File, error)
 	buildTransport    func(config.Config) (transport.Transport, error)
 	checkAvailability func(context.Context, transport.Transport, time.Duration) error
 }
@@ -30,7 +29,7 @@ type doctorDeps struct {
 func defaultDoctorDeps() doctorDeps {
 	return doctorDeps{
 		lookPath:          exec.LookPath,
-		stat:              os.Stat,
+		open:              os.Open,
 		buildTransport:    buildTransport,
 		checkAvailability: checkSlurmAvailability,
 	}
@@ -48,17 +47,17 @@ func runDoctorWithDeps(cfg config.Config, out io.Writer, deps doctorDeps) error 
 
 	fmt.Fprintln(out, "slurm-monitor doctor")
 	fmt.Fprintf(out, "mode: %s\n", cfg.Mode)
-	fmt.Fprintf(out, "target: %s\n\n", target)
+	fmt.Fprintf(out, "target: %s\n\n", transport.CleanText(target))
 
 	checks := buildDoctorChecks(cfg, deps)
 	failed := false
 	for _, check := range checks {
 		if check.err != nil {
 			failed = true
-			fmt.Fprintf(out, "[fail] %s: %v\n", check.name, check.err)
+			fmt.Fprintf(out, "[fail] %s: %s\n", check.name, transport.CleanText(check.err.Error()))
 			continue
 		}
-		fmt.Fprintf(out, "[ok] %s: %s\n", check.name, check.detail)
+		fmt.Fprintf(out, "[ok] %s: %s\n", check.name, transport.CleanText(check.detail))
 	}
 
 	if failed {
@@ -82,34 +81,48 @@ func buildDoctorChecks(cfg config.Config, deps doctorDeps) []doctorCheck {
 		} else {
 			checks = append(checks, doctorCheck{
 				name:   scope + " tool " + tool,
-				detail: path,
+				detail: transport.CleanText(path),
 			})
 		}
 	}
 
+	openFile := deps.open
+	if openFile == nil {
+		openFile = os.Open
+	}
+
 	appendFileCheck := func(name string, path string) {
-		if strings.TrimSpace(path) == "" {
+		if path == "" {
 			return
 		}
-		resolved := path
-		info, err := deps.stat(resolved)
+		display := transport.CleanText(path)
+		f, err := openFile(path)
 		if err != nil {
 			checks = append(checks, doctorCheck{
 				name: name,
-				err:  fmt.Errorf("path is not readable: %s", resolved),
+				err:  fmt.Errorf("path is not readable: %s", display),
+			})
+			return
+		}
+		defer f.Close()
+		info, err := f.Stat()
+		if err != nil {
+			checks = append(checks, doctorCheck{
+				name: name,
+				err:  fmt.Errorf("path is not readable: %s", display),
 			})
 			return
 		}
 		if info.IsDir() {
 			checks = append(checks, doctorCheck{
 				name: name,
-				err:  fmt.Errorf("expected a file but found a directory: %s", resolved),
+				err:  fmt.Errorf("expected a file but found a directory: %s", display),
 			})
 			return
 		}
 		checks = append(checks, doctorCheck{
 			name:   name,
-			detail: resolved,
+			detail: display,
 		})
 	}
 
@@ -133,7 +146,7 @@ func buildDoctorChecks(cfg config.Config, deps doctorDeps) []doctorCheck {
 	}
 
 	if ssh, ok := tr.(*transport.SSHTransport); ok {
-		checks = append(checks, doctorCheck{name: "ssh multiplexing", detail: ssh.MultiplexingStatus()})
+		checks = append(checks, doctorCheck{name: "ssh multiplexing", detail: transport.CleanText(ssh.MultiplexingStatus())})
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), cfg.CommandTimeout)
 	defer cancel()
@@ -146,7 +159,7 @@ func buildDoctorChecks(cfg config.Config, deps doctorDeps) []doctorCheck {
 	} else {
 		checks = append(checks, doctorCheck{
 			name:   "slurm preflight",
-			detail: "required Slurm commands are reachable on " + tr.Describe(),
+			detail: "required Slurm commands are reachable on " + transport.CleanText(tr.Describe()),
 		})
 	}
 
@@ -166,7 +179,7 @@ func RunDryRun(cfg config.Config, out io.Writer) error {
 
 	fmt.Fprintln(out, "slurm-monitor dry-run")
 	fmt.Fprintf(out, "mode: %s\n", cfg.Mode)
-	fmt.Fprintf(out, "target: %s\n", target)
+	fmt.Fprintf(out, "target: %s\n", transport.CleanText(target))
 	fmt.Fprintf(out, "refresh: %s\n", cfg.Refresh)
 	fmt.Fprintf(out, "connect-timeout: %s\n", cfg.ConnectTimeout)
 	fmt.Fprintf(out, "command-timeout: %s\n", cfg.CommandTimeout)

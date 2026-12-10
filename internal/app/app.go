@@ -24,7 +24,7 @@ type missingSlurmCommandsError struct {
 }
 
 func (e *missingSlurmCommandsError) Error() string {
-	return fmt.Sprintf("missing required Slurm commands on %s: %s", e.source, e.missing)
+	return fmt.Sprintf("missing required Slurm commands on %s: %s", transport.CleanText(e.source), transport.CleanText(e.missing))
 }
 
 func Run(cfg config.Config) error {
@@ -44,7 +44,7 @@ func Run(cfg config.Config) error {
 	}
 	if ssh, ok := tr.(*transport.SSHTransport); ok {
 		if notice := ssh.MultiplexingNotice(); notice != "" {
-			fmt.Fprintln(os.Stderr, notice)
+			fmt.Fprintln(os.Stderr, transport.CleanText(notice))
 		}
 	}
 
@@ -62,9 +62,10 @@ func Run(cfg config.Config) error {
 		return err
 	}
 
+	source := transport.CleanText(tr.Describe())
 	collector := slurm.NewCollector(tr, cfg.CommandTimeout)
 	if cfg.Once {
-		return runOnce(ctx, collector, tr.Describe())
+		return runOnce(ctx, collector, source)
 	}
 
 	updates := make(chan monitor.Update, 8)
@@ -72,7 +73,7 @@ func Run(cfg config.Config) error {
 	go loop.Run(ctx, updates)
 
 	model := tui.NewModel(tui.Options{
-		Source:  tr.Describe(),
+		Source:  source,
 		Compact: cfg.Compact,
 		NoColor: cfg.NoColor,
 		Updates: updates,
@@ -116,6 +117,7 @@ func checkSlurmAvailability(ctx context.Context, tr transport.Transport, timeout
 
 	res, err := tr.Run(checkCtx, checkCmd)
 	if err != nil {
+		source := transport.CleanText(tr.Describe())
 		var runErr *transport.RunError
 		if errors.As(err, &runErr) && runErr.ExitCode == 7 {
 			missing := ""
@@ -126,17 +128,17 @@ func checkSlurmAvailability(ctx context.Context, tr transport.Transport, timeout
 				}
 			}
 			if missing == "" {
-				return fmt.Errorf("Slurm capability check failed without a missing-command list on %s: %w", tr.Describe(), err)
+				return fmt.Errorf("Slurm capability check failed without a missing-command list on %s: %w", source, err)
 			}
 			return &missingSlurmCommandsError{
-				source:  tr.Describe(),
+				source:  source,
 				missing: missing,
 			}
 		}
 		if errors.As(err, &runErr) && runErr.Timeout {
-			return fmt.Errorf("Slurm capability check timed out on %s; consider increasing --command-timeout: %w", tr.Describe(), err)
+			return fmt.Errorf("Slurm capability check timed out on %s; consider increasing --command-timeout: %w", source, err)
 		}
-		return fmt.Errorf("failed Slurm capability check on %s: %w", tr.Describe(), err)
+		return fmt.Errorf("failed Slurm capability check on %s: %w", source, err)
 	}
 	return nil
 }
@@ -177,9 +179,9 @@ func awaitSlurmAvailabilityWithBackoff(
 
 		fmt.Fprintf(
 			os.Stderr,
-			"slurm-monitor: transient preflight failure on %s: %v; retrying in %s (Ctrl+C to stop)\n",
-			tr.Describe(),
-			err,
+			"slurm-monitor: transient preflight failure on %s: %s; retrying in %s (Ctrl+C to stop)\n",
+			transport.CleanText(tr.Describe()),
+			transport.CleanText(err.Error()),
 			delay,
 		)
 
@@ -215,7 +217,7 @@ func runOnce(ctx context.Context, collector *slurm.Collector, source string) err
 		return err
 	}
 
-	fmt.Fprintf(os.Stdout, "source: %s\n", source)
+	fmt.Fprintf(os.Stdout, "source: %s\n", transport.CleanText(source))
 	fmt.Fprintf(os.Stdout, "collected_at: %s\n", snapshot.CollectedAt.Format(time.RFC3339))
 	fmt.Fprintf(
 		os.Stdout,
