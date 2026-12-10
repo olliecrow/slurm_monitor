@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -10,8 +11,11 @@ import (
 	"time"
 
 	"github.com/olliecrow/slurm_monitor/internal/config"
+	"github.com/olliecrow/slurm_monitor/internal/slurm"
 	"github.com/olliecrow/slurm_monitor/internal/transport"
 )
+
+const validDoctorSnapshotStdout = "__SLURM_MONITOR_BEGIN__\nNodeName=node-a CPUAlloc=4 CPUEfctv=16 CPUTot=16 State=MIXED CfgTRES=cpu=16,gres/gpu=2 AllocTRES=cpu=4,gres/gpu=1\n__SLURM_MONITOR_SPLIT__\n1001|RUNNING|alice|gpu|4|16G|cpu=4,gres/gpu=1|None\n1002|PENDING|bob|cpu|2|8G|cpu=2|Priority\n"
 
 func TestRunDoctorWithDepsLocalPass(t *testing.T) {
 	cfg := config.Config{
@@ -25,7 +29,7 @@ func TestRunDoctorWithDepsLocalPass(t *testing.T) {
 		},
 		open: os.Open,
 		buildTransport: func(config.Config) (transport.Transport, error) {
-			return fakeTransport{}, nil
+			return fakeTransport{result: transport.RunResult{Stdout: validDoctorSnapshotStdout}}, nil
 		},
 		checkAvailability: func(context.Context, transport.Transport, time.Duration) error {
 			return nil
@@ -44,6 +48,7 @@ func TestRunDoctorWithDepsLocalPass(t *testing.T) {
 		"[ok] local tool sh",
 		"[ok] local tool squeue",
 		"[ok] local tool scontrol",
+		"[ok] slurm snapshot: 2 jobs, 1 nodes in ",
 		"doctor result: PASS",
 	}
 	for _, item := range required {
@@ -158,7 +163,7 @@ type describedTransport struct {
 }
 
 func (t describedTransport) Run(context.Context, string) (transport.RunResult, error) {
-	return transport.RunResult{}, nil
+	return transport.RunResult{Stdout: validDoctorSnapshotStdout}, nil
 }
 
 func (t describedTransport) Describe() string {
@@ -329,5 +334,186 @@ func TestRunDryRunIncludesFilterSummary(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "filters: partition=gpu,highmem user=alice\n") {
 		t.Fatalf("expected filter summary in dry-run output:\n%s", out.String())
+	}
+}
+
+func TestRunDoctorChecksIdentityFilePermissions(t *testing.T) {
+	dir := t.TempDir()
+	openKey := filepath.Join(dir, "id_open")
+	if err := os.WriteFile(openKey, []byte("dummy"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	strictKey := filepath.Join(dir, "id_strict")
+	if err := os.WriteFile(strictKey, []byte("dummy"), 0o400); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(strictKey, 0o600) })
+
+	openConfig := filepath.Join(dir, "ssh_config")
+	if err := os.WriteFile(openConfig, []byte("Host cluster\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	deps := doctorDeps{
+		lookPath: func(name string) (string, error) { return "/usr/bin/" + name, nil },
+		open:     os.Open,
+		buildTransport: func(config.Config) (transport.Transport, error) {
+			return describedTransport{description: "ssh:cluster"}, nil
+		},
+		checkAvailability: func(context.Context, transport.Transport, time.Duration) error { return nil },
+	}
+
+	var out strings.Builder
+	err := runDoctorWithDeps(config.Config{
+		Mode:           config.ModeRemote,
+		Target:         "cluster",
+		IdentityFile:   openKey,
+		ConnectTimeout: 5 * time.Second,
+		CommandTimeout: 15 * time.Second,
+	}, &out, deps)
+	if err == nil {
+		t.Fatalf("expected open identity file permissions to fail, got:\n%s", out.String())
+	}
+	if !strings.Contains(out.String(), "expected 0600 or 0400") {
+		t.Fatalf("expected actionable permission message, got:\n%s", out.String())
+	}
+
+	// 0400 identity file and 0644 ssh_config should both pass.
+	out.Reset()
+	err = runDoctorWithDeps(config.Config{
+		Mode:           config.ModeRemote,
+		Target:         "cluster",
+		SSHConfig:      openConfig,
+		IdentityFile:   strictKey,
+		ConnectTimeout: 5 * time.Second,
+		CommandTimeout: 15 * time.Second,
+	}, &out, deps)
+	if err != nil {
+		t.Fatalf("expected 0400 identity key and 0644 ssh config to pass, got %v\n%s", err, out.String())
+	}
+}
+
+func TestRunDoctorWarnsOnTightTimeoutRatioAndStillPasses(t *testing.T) {
+	deps := doctorDeps{
+		lookPath: func(name string) (string, error) { return "/usr/bin/" + name, nil },
+		open:     os.Open,
+		buildTransport: func(config.Config) (transport.Transport, error) {
+			return describedTransport{description: "ssh:cluster"}, nil
+		},
+		checkAvailability: func(context.Context, transport.Transport, time.Duration) error { return nil },
+	}
+
+	var out strings.Builder
+	err := runDoctorWithDeps(config.Config{
+		Mode:           config.ModeRemote,
+		Target:         "cluster",
+		ConnectTimeout: 10 * time.Second,
+		CommandTimeout: 15 * time.Second,
+	}, &out, deps)
+	if err != nil {
+		t.Fatalf("expected PASS despite warning, got %v\n%s", err, out.String())
+	}
+	if !strings.Contains(out.String(), "[warn] ssh timeout configuration:") || !strings.Contains(out.String(), "doctor result: PASS") {
+		t.Fatalf("expected [warn] and PASS, got:\n%s", out.String())
+	}
+
+	// No warning when 2*ConnectTimeout <= CommandTimeout.
+	out.Reset()
+	err = runDoctorWithDeps(config.Config{
+		Mode:           config.ModeRemote,
+		Target:         "cluster",
+		ConnectTimeout: 5 * time.Second,
+		CommandTimeout: 10 * time.Second,
+	}, &out, deps)
+	if err != nil {
+		t.Fatalf("expected PASS, got %v", err)
+	}
+	if strings.Contains(out.String(), "[warn]") {
+		t.Fatalf("did not expect warning when 2*connect <= command timeout, got:\n%s", out.String())
+	}
+}
+
+func TestRunDoctorSnapshotSmokeCheckFailureAndJSONOutput(t *testing.T) {
+	// Snapshot failure fails doctor and emits structured FAIL JSON.
+	failDeps := doctorDeps{
+		lookPath: func(name string) (string, error) { return "/usr/bin/" + name, nil },
+		open:     os.Open,
+		buildTransport: func(config.Config) (transport.Transport, error) {
+			return describedTransport{description: "ssh:cluster"}, nil
+		},
+		checkAvailability: func(context.Context, transport.Transport, time.Duration) error { return nil },
+		collectSnapshot: func(context.Context, transport.Transport, config.Config) (slurm.Snapshot, error) {
+			return slurm.Snapshot{}, errors.New("squeue timed out")
+		},
+	}
+
+	var failJSON strings.Builder
+	err := runDoctorWithDeps(config.Config{
+		Mode:           config.ModeRemote,
+		Target:         "cluster",
+		JSON:           true,
+		ConnectTimeout: 10 * time.Second,
+		CommandTimeout: 15 * time.Second,
+	}, &failJSON, failDeps)
+	if err == nil {
+		t.Fatal("expected non-nil error when doctor --json fails")
+	}
+
+	var decodedFail doctorJSON
+	if jerr := json.Unmarshal([]byte(failJSON.String()), &decodedFail); jerr != nil {
+		t.Fatalf("doctor --json output invalid JSON: %v\n%s", jerr, failJSON.String())
+	}
+	if decodedFail.SchemaVersion != 1 || decodedFail.Mode != "remote" || decodedFail.Target != "cluster" || decodedFail.Result != "FAIL" {
+		t.Fatalf("unexpected FAIL doctor JSON header: %+v", decodedFail)
+	}
+	foundWarn := false
+	foundSnapFail := false
+	for _, c := range decodedFail.Checks {
+		if c.Name == "ssh timeout configuration" && c.Status == "warn" {
+			foundWarn = true
+		}
+		if c.Name == "slurm snapshot" && c.Status == "fail" && strings.Contains(c.Error, "squeue timed out") {
+			foundSnapFail = true
+		}
+	}
+	if !foundWarn || !foundSnapFail {
+		t.Fatalf("expected warn and snapshot fail checks in JSON, got %+v", decodedFail.Checks)
+	}
+
+	// PASS JSON with warning still returns nil error and result PASS.
+	passDeps := doctorDeps{
+		lookPath: func(name string) (string, error) { return "/usr/bin/" + name, nil },
+		open:     os.Open,
+		buildTransport: func(config.Config) (transport.Transport, error) {
+			return describedTransport{description: "ssh:cluster"}, nil
+		},
+		checkAvailability: func(context.Context, transport.Transport, time.Duration) error { return nil },
+	}
+	var passJSON strings.Builder
+	err = runDoctorWithDeps(config.Config{
+		Mode:           config.ModeRemote,
+		Target:         "cluster",
+		JSON:           true,
+		ConnectTimeout: 10 * time.Second,
+		CommandTimeout: 15 * time.Second,
+	}, &passJSON, passDeps)
+	if err != nil {
+		t.Fatalf("expected nil error for PASS doctor --json, got %v", err)
+	}
+	var decodedPass doctorJSON
+	if jerr := json.Unmarshal([]byte(passJSON.String()), &decodedPass); jerr != nil {
+		t.Fatalf("invalid PASS JSON: %v\n%s", jerr, passJSON.String())
+	}
+	if decodedPass.SchemaVersion != 1 || decodedPass.Result != "PASS" {
+		t.Fatalf("unexpected PASS doctor JSON: %+v", decodedPass)
+	}
+	foundSnapOK := false
+	for _, c := range decodedPass.Checks {
+		if c.Name == "slurm snapshot" && c.Status == "ok" && strings.Contains(c.Detail, "2 jobs, 1 nodes in ") {
+			foundSnapOK = true
+		}
+	}
+	if !foundSnapOK {
+		t.Fatalf("expected ok slurm snapshot check in JSON, got %+v", decodedPass.Checks)
 	}
 }
