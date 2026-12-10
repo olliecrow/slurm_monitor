@@ -121,8 +121,10 @@ func runMonitorWithDeps(cfg config.Config, deps monitorDeps) error {
 		return err
 	}
 
+	refreshCh := make(chan struct{}, 1)
 	updates := make(chan monitor.Update, 8)
 	loop := monitor.NewLoop(collector, cfg.Refresh)
+	loop.RefreshCh = refreshCh
 	loopDone := make(chan struct{})
 	go func() {
 		defer close(loopDone)
@@ -134,6 +136,8 @@ func runMonitorWithDeps(cfg config.Config, deps monitorDeps) error {
 		FilterSummary: filter.Summary(),
 		Compact:       cfg.Compact,
 		NoColor:       cfg.NoColor,
+		Refresh:       cfg.Refresh,
+		RefreshCh:     refreshCh,
 		Updates:       updates,
 	})
 
