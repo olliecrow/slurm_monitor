@@ -108,7 +108,7 @@ func runMonitorWithDeps(cfg config.Config, deps monitorDeps) error {
 		if err := checkSlurmAvailability(sigCtx, tr, cfg.CommandTimeout); err != nil {
 			return err
 		}
-		return runOnce(sigCtx, collector, source, deps.stdout)
+		return runOnceWithConfig(sigCtx, collector, source, cfg, deps.stdout)
 	}
 
 	err = awaitSlurmAvailability(sigCtx, tr, cfg.CommandTimeout)
@@ -262,138 +262,19 @@ func isMissingSlurmCommandError(err error) bool {
 }
 
 func runOnce(ctx context.Context, collector *slurm.Collector, source string, out io.Writer) error {
+	return runOnceWithConfig(ctx, collector, source, config.Config{Once: true}, out)
+}
+
+func runOnceWithConfig(ctx context.Context, collector *slurm.Collector, source string, cfg config.Config, out io.Writer) error {
 	snapshot, err := collector.Collect(ctx)
 	if err != nil {
 		return err
 	}
 
-	fmt.Fprintf(out, "source: %s\n", transport.CleanText(source))
-	fmt.Fprintf(out, "collected_at: %s\n", snapshot.CollectedAt.Format(time.RFC3339))
-	fmt.Fprintf(
-		out,
-		"queue_jobs: running_cpu=%d running_gpu=%d pending_cpu=%d pending_gpu=%d other=%d total=%d\n",
-		snapshot.Queue.RunningCPUJobs,
-		snapshot.Queue.RunningGPUJobs,
-		snapshot.Queue.PendingCPUJobs,
-		snapshot.Queue.PendingGPUJobs,
-		snapshot.Queue.Other,
-		snapshot.Queue.TotalJobs(),
-	)
-	fmt.Fprintf(
-		out,
-		"queue_resources: running_cpu=%d running_gpu=%d pending_cpu=%d pending_gpu=%d\n",
-		snapshot.Queue.ResourceLoad.RunningCPU,
-		snapshot.Queue.ResourceLoad.RunningGPU,
-		snapshot.Queue.ResourceLoad.PendingCPU,
-		snapshot.Queue.ResourceLoad.PendingGPU,
-	)
-	fmt.Fprintf(
-		out,
-		"available_resources: cpu=%d gpu=%d schedulable_nodes=%d total_nodes=%d\n",
-		snapshot.Available.CPU,
-		snapshot.Available.GPU,
-		snapshot.Available.SchedulableNodes,
-		snapshot.Available.TotalNodes,
-	)
-
-	partitions := append([]slurm.PartitionSummary(nil), snapshot.Partitions...)
-	slurm.SortPartitionsForDisplay(partitions)
-	totalPartitions := len(partitions)
-	if len(partitions) > 10 {
-		partitions = partitions[:10]
+	limit := resolveOnceLimit(cfg)
+	if cfg.JSON {
+		return writeSnapshotJSON(out, source, snapshot, limit)
 	}
-	fmt.Fprintf(out, "partitions: shown=%d total=%d\n", len(partitions), totalPartitions)
-	for _, partition := range partitions {
-		q := partition.Queue
-		fmt.Fprintf(
-			out,
-			"  - %s running_cpu_jobs=%d running_gpu_jobs=%d pending_cpu_jobs=%d pending_gpu_jobs=%d other=%d running_cpu=%d running_gpu=%d pending_cpu=%d pending_gpu=%d\n",
-			partition.Name,
-			q.RunningCPUJobs,
-			q.RunningGPUJobs,
-			q.PendingCPUJobs,
-			q.PendingGPUJobs,
-			q.Other,
-			q.ResourceLoad.RunningCPU,
-			q.ResourceLoad.RunningGPU,
-			q.ResourceLoad.PendingCPU,
-			q.ResourceLoad.PendingGPU,
-		)
-	}
-
-	users := append([]slurm.UserSummary(nil), snapshot.Users...)
-	slurm.SortUsersForDisplay(users)
-	totalUsers := len(users)
-	if len(users) > 10 {
-		users = users[:10]
-	}
-	fmt.Fprintf(out, "users: shown=%d total=%d\n", len(users), totalUsers)
-	for _, user := range users {
-		fmt.Fprintf(
-			out,
-			"  - %s running_cpu=%d running_gpu=%d running_cpu_jobs=%d running_gpu_jobs=%d pending_cpu_jobs=%d pending_gpu_jobs=%d pending_cpu=%d pending_gpu=%d pending_mem=%s\n",
-			user.User,
-			user.RunningCPU,
-			user.RunningGPU,
-			user.RunningCPUJobs,
-			user.RunningGPUJobs,
-			user.PendingCPUJobs,
-			user.PendingGPUJobs,
-			user.PendingCPU,
-			user.PendingGPU,
-			formatMemMB(user.PendingMemMB),
-		)
-	}
-
-	pendingReasons := append([]slurm.PendingReasonSummary(nil), snapshot.PendingReasons...)
-	slurm.SortPendingReasonsForDisplay(pendingReasons)
-	totalPendingReasons := len(pendingReasons)
-	if len(pendingReasons) > 10 {
-		pendingReasons = pendingReasons[:10]
-	}
-	fmt.Fprintf(out, "pending_reasons: shown=%d total=%d\n", len(pendingReasons), totalPendingReasons)
-	for _, reason := range pendingReasons {
-		fmt.Fprintf(
-			out,
-			"  - reason=%q tasks=%d cpu=%d gpu=%d\n",
-			reason.Reason,
-			reason.Tasks,
-			reason.CPU,
-			reason.GPU,
-		)
-	}
-
-	jobs := append([]slurm.JobSummary(nil), snapshot.Jobs...)
-	slurm.SortJobsForDisplay(jobs)
-	totalJobs := len(jobs)
-	if len(jobs) > 10 {
-		jobs = jobs[:10]
-	}
-	fmt.Fprintf(out, "jobs: shown=%d total=%d grouping=root+user+partition+state+pending_reason\n", len(jobs), totalJobs)
-	for _, job := range jobs {
-		fmt.Fprintf(
-			out,
-			"  - %s user=%s partition=%s state=%s reason=%q tasks=%d cpu=%d gpu=%d\n",
-			job.JobID,
-			job.User,
-			job.Partition,
-			job.State,
-			job.Reason,
-			job.Tasks,
-			job.CPU,
-			job.GPU,
-		)
-	}
-
+	writeSnapshotText(out, source, snapshot, limit)
 	return nil
-}
-
-func formatMemMB(value int) string {
-	if value >= 1024*1024 {
-		return fmt.Sprintf("%.1fT", float64(value)/1024.0/1024.0)
-	}
-	if value >= 1024 {
-		return fmt.Sprintf("%.1fG", float64(value)/1024.0)
-	}
-	return fmt.Sprintf("%dM", value)
 }

@@ -40,6 +40,9 @@ type Config struct {
 	NoColor        bool
 	Compact        bool
 	Once           bool
+	JSON           bool
+	Limit          int
+	LimitSet       bool
 	Duration       time.Duration
 }
 
@@ -67,6 +70,8 @@ func newFlagSet(cfg *Config) *flag.FlagSet {
 	fs.BoolVar(&cfg.NoColor, "no-color", false, "disable ANSI color styling")
 	fs.BoolVar(&cfg.Compact, "compact", false, "force compact TUI layout for smaller terminals")
 	fs.BoolVar(&cfg.Once, "once", false, "collect one snapshot, print summary, and exit")
+	fs.BoolVar(&cfg.JSON, "json", false, "emit structured JSON output (supported with --once and doctor)")
+	fs.IntVar(&cfg.Limit, "limit", 0, "max rows per section in --once output (0 = unlimited; default 10 for text, unlimited for JSON)")
 	fs.DurationVar(&cfg.Duration, "duration", 0, "optional total runtime limit; 0 means run until interrupted")
 
 	return fs
@@ -112,6 +117,8 @@ func HelpText() string {
 	b.WriteString("  slurm-monitor cluster_alias\n")
 	b.WriteString("  slurm-monitor --refresh 1s user@cluster.example.org\n")
 	b.WriteString("  slurm-monitor --once cluster_alias\n")
+	b.WriteString("  slurm-monitor --once --json cluster_alias\n")
+	b.WriteString("  slurm-monitor --once --limit 25 cluster_alias\n")
 	b.WriteString("  slurm-monitor --duration 30m cluster_alias\n")
 	b.WriteString("  slurm-monitor doctor cluster_alias\n")
 	b.WriteString("  slurm-monitor dry-run --once cluster_alias\n")
@@ -169,6 +176,12 @@ func ParseArgs(args []string) (Config, error) {
 		}
 		args = args[n:]
 	}
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "limit" {
+			cfg.LimitSet = true
+		}
+	})
+
 	if len(pos) > 1 {
 		return Config{}, fmt.Errorf("expected zero or one positional target, got %d", len(pos))
 	}
@@ -199,6 +212,17 @@ func ParseArgs(args []string) (Config, error) {
 	}
 	if cfg.Port < 0 || cfg.Port > 65535 {
 		return Config{}, fmt.Errorf("--port must be between 0 and 65535")
+	}
+	if cfg.Limit < 0 {
+		return Config{}, fmt.Errorf("--limit must be >= 0")
+	}
+	if cfg.LimitSet && (!cfg.Once || cfg.Command == CommandDoctor) {
+		return Config{}, fmt.Errorf("--limit requires --once")
+	}
+	if cfg.JSON {
+		if cfg.Command == CommandDryRun || (cfg.Command == CommandMonitor && !cfg.Once) {
+			return Config{}, fmt.Errorf("--json is only supported with --once or doctor")
+		}
 	}
 
 	if cfg.Mode == ModeLocal {

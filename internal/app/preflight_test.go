@@ -142,6 +142,7 @@ func TestRunDryRunRemoteOnce(t *testing.T) {
 	required := []string{
 		"mode: remote",
 		"target: cluster_alias",
+		"limit: 10",
 		"Collect one snapshot, print summary metrics, and exit.",
 		"duration: 30m0s",
 	}

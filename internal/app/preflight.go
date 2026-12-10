@@ -193,6 +193,17 @@ func RunDryRun(cfg config.Config, out io.Writer) error {
 	fmt.Fprintf(out, "command-timeout: %s\n", cfg.CommandTimeout)
 	fmt.Fprintf(out, "duration: %s\n", duration)
 	fmt.Fprintf(out, "once: %t\n", cfg.Once)
+	if cfg.Once {
+		limitText := fmt.Sprintf("%d", defaultOnceTextLimit)
+		if cfg.LimitSet {
+			if cfg.Limit == 0 {
+				limitText = "unlimited"
+			} else {
+				limitText = fmt.Sprintf("%d", cfg.Limit)
+			}
+		}
+		fmt.Fprintf(out, "limit: %s\n", limitText)
+	}
 	fmt.Fprintf(out, "compact: %t\n", cfg.Compact)
 	fmt.Fprintf(out, "no-color: %t\n\n", cfg.NoColor)
 

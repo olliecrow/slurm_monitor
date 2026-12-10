@@ -242,3 +242,46 @@ func TestParseArgsRejectsControlCharsInSSHPaths(t *testing.T) {
 		t.Fatalf("unexpected paths: config=%q identity=%q", cfg.SSHConfig, cfg.IdentityFile)
 	}
 }
+
+func TestParseArgsJSONAndLimitValidation(t *testing.T) {
+	valid := []struct {
+		args     []string
+		wantJSON bool
+		wantLim  int
+		wantSet  bool
+	}{
+		{args: []string{"--once", "--json"}, wantJSON: true, wantLim: 0, wantSet: false},
+		{args: []string{"--once", "--json", "--limit", "5"}, wantJSON: true, wantLim: 5, wantSet: true},
+		{args: []string{"--once", "--json", "--limit=0"}, wantJSON: true, wantLim: 0, wantSet: true},
+		{args: []string{"--once", "--limit", "25", "cluster_alias"}, wantJSON: false, wantLim: 25, wantSet: true},
+		{args: []string{"doctor", "--json", "cluster_alias"}, wantJSON: true, wantLim: 0, wantSet: false},
+		{args: []string{"dry-run", "--once", "--limit", "5"}, wantJSON: false, wantLim: 5, wantSet: true},
+	}
+	for _, tc := range valid {
+		cfg, err := ParseArgs(tc.args)
+		if err != nil {
+			t.Fatalf("ParseArgs(%v) unexpected error: %v", tc.args, err)
+		}
+		if cfg.JSON != tc.wantJSON || cfg.Limit != tc.wantLim || cfg.LimitSet != tc.wantSet {
+			t.Fatalf("ParseArgs(%v) got json=%t limit=%d limitSet=%t, want %t %d %t",
+				tc.args, cfg.JSON, cfg.Limit, cfg.LimitSet, tc.wantJSON, tc.wantLim, tc.wantSet)
+		}
+	}
+
+	invalid := [][]string{
+		{"--json"},
+		{"--json", "cluster_alias"},
+		{"dry-run", "--json"},
+		{"dry-run", "--once", "--json"},
+		{"--limit", "5"},
+		{"--limit", "0"},
+		{"--once", "--limit", "-1"},
+		{"doctor", "--limit", "5"},
+		{"doctor", "--once", "--limit", "5"},
+	}
+	for _, args := range invalid {
+		if _, err := ParseArgs(args); err == nil {
+			t.Errorf("ParseArgs(%v) expected error, got nil", args)
+		}
+	}
+}

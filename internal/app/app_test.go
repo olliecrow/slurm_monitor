@@ -3,7 +3,9 @@ package app
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -412,5 +414,170 @@ func TestAppRunWaitsForLoopShutdown(t *testing.T) {
 	}
 	if !tr.collectExited.Load() {
 		t.Fatal("expected runMonitorWithDeps to wait for loop.Run shutdown before returning")
+	}
+}
+
+func makeLargeSnapshot(count int) slurm.Snapshot {
+	snap := slurm.Snapshot{
+		CollectedAt: time.Date(2026, 4, 10, 12, 0, 0, 0, time.UTC),
+		Queue: slurm.QueueSummary{
+			RunningCPUJobs: count,
+			PendingGPUJobs: count,
+			ResourceLoad: slurm.ResourceTotals{
+				RunningCPU: count * 4,
+				PendingGPU: count,
+			},
+		},
+		Available: slurm.AvailableResources{
+			CPU:              128,
+			GPU:              8,
+			SchedulableNodes: 4,
+			TotalNodes:       4,
+		},
+	}
+	for i := 1; i <= count; i++ {
+		snap.Partitions = append(snap.Partitions, slurm.PartitionSummary{
+			Name: fmt.Sprintf("part-%02d", i),
+			Queue: slurm.QueueSummary{
+				RunningCPUJobs: i,
+				ResourceLoad:   slurm.ResourceTotals{RunningCPU: i * 4},
+			},
+		})
+		snap.Users = append(snap.Users, slurm.UserSummary{
+			User:           fmt.Sprintf("user-%02d", i),
+			RunningCPU:     i * 4,
+			RunningCPUJobs: i,
+			PendingMemMB:   i * 1024,
+		})
+		snap.PendingReasons = append(snap.PendingReasons, slurm.PendingReasonSummary{
+			Reason: fmt.Sprintf("Reason%02d", i),
+			Tasks:  i,
+			CPU:    i * 2,
+		})
+		snap.Jobs = append(snap.Jobs, slurm.JobSummary{
+			JobID:     fmt.Sprintf("%d", 1000+i),
+			User:      fmt.Sprintf("user-%02d", i),
+			Partition: fmt.Sprintf("part-%02d", i),
+			State:     "RUNNING",
+			Tasks:     1,
+			CPU:       4,
+		})
+	}
+	return snap
+}
+
+func TestWriteSnapshotTextLimits(t *testing.T) {
+	snap := makeLargeSnapshot(12)
+
+	var defaultBuf bytes.Buffer
+	writeSnapshotText(&defaultBuf, "local", snap, defaultOnceTextLimit)
+	if !strings.Contains(defaultBuf.String(), "partitions: shown=10 total=12") ||
+		!strings.Contains(defaultBuf.String(), "users: shown=10 total=12") ||
+		!strings.Contains(defaultBuf.String(), "pending_reasons: shown=10 total=12") ||
+		!strings.Contains(defaultBuf.String(), "jobs: shown=10 total=12 grouping=root+user+partition+state+pending_reason") {
+		t.Fatalf("expected default text limit of 10, got:\n%s", defaultBuf.String())
+	}
+
+	var unlimitedBuf bytes.Buffer
+	writeSnapshotText(&unlimitedBuf, "local", snap, 0)
+	if !strings.Contains(unlimitedBuf.String(), "partitions: shown=12 total=12") ||
+		!strings.Contains(unlimitedBuf.String(), "jobs: shown=12 total=12") {
+		t.Fatalf("expected unlimited text output, got:\n%s", unlimitedBuf.String())
+	}
+
+	var customBuf bytes.Buffer
+	writeSnapshotText(&customBuf, "local", snap, 3)
+	if !strings.Contains(customBuf.String(), "partitions: shown=3 total=12") ||
+		!strings.Contains(customBuf.String(), "users: shown=3 total=12") {
+		t.Fatalf("expected custom text limit of 3, got:\n%s", customBuf.String())
+	}
+}
+
+func TestWriteSnapshotJSONStructureAndLimits(t *testing.T) {
+	snap := makeLargeSnapshot(12)
+
+	// Unset limit in JSON mode returns all rows with 2-space indent.
+	var allBuf bytes.Buffer
+	if err := writeSnapshotJSON(&allBuf, "ssh:cluster\x1b[31m", snap, 0); err != nil {
+		t.Fatalf("writeSnapshotJSON failed: %v", err)
+	}
+	rawAll := allBuf.String()
+	if !strings.Contains(rawAll, "\n  \"schema_version\": 1,\n") {
+		t.Fatalf("expected 2-space indented schema_version=1, got:\n%s", rawAll)
+	}
+	var decoded snapshotJSON
+	if err := json.Unmarshal([]byte(rawAll), &decoded); err != nil {
+		t.Fatalf("invalid JSON: %v", err)
+	}
+	if decoded.SchemaVersion != 1 || decoded.Source != "ssh:cluster" {
+		t.Fatalf("unexpected metadata: %+v", decoded)
+	}
+	if decoded.Partitions.Shown != 12 || decoded.Partitions.Total != 12 || len(decoded.Partitions.Items) != 12 {
+		t.Fatalf("expected all 12 partitions, got shown=%d total=%d len=%d",
+			decoded.Partitions.Shown, decoded.Partitions.Total, len(decoded.Partitions.Items))
+	}
+	if decoded.Jobs.Grouping != "root+user+partition+state+pending_reason" {
+		t.Fatalf("unexpected jobs grouping: %q", decoded.Jobs.Grouping)
+	}
+
+	// Explicit limit caps rows and reports shown/total.
+	var cappedBuf bytes.Buffer
+	if err := writeSnapshotJSON(&cappedBuf, "local", snap, 2); err != nil {
+		t.Fatalf("writeSnapshotJSON capped failed: %v", err)
+	}
+	var capped snapshotJSON
+	if err := json.Unmarshal(cappedBuf.Bytes(), &capped); err != nil {
+		t.Fatalf("invalid capped JSON: %v", err)
+	}
+	if capped.Partitions.Shown != 2 || capped.Partitions.Total != 12 || len(capped.Partitions.Items) != 2 ||
+		capped.Users.Shown != 2 || capped.Users.Total != 12 ||
+		capped.PendingReasons.Shown != 2 || capped.PendingReasons.Total != 12 ||
+		capped.Jobs.Shown != 2 || capped.Jobs.Total != 12 {
+		t.Fatalf("expected capped shown=2 total=12 across sections, got %+v", capped)
+	}
+
+	// Empty snapshot serializes non-nil [] arrays (never null).
+	var emptyBuf bytes.Buffer
+	if err := writeSnapshotJSON(&emptyBuf, "local", slurm.Snapshot{CollectedAt: snap.CollectedAt}, 0); err != nil {
+		t.Fatalf("writeSnapshotJSON empty failed: %v", err)
+	}
+	if strings.Contains(emptyBuf.String(), ": null") {
+		t.Fatalf("expected non-nil empty arrays in JSON, got:\n%s", emptyBuf.String())
+	}
+}
+
+func TestRunOnceWithConfigJSONModeAndLimitResolution(t *testing.T) {
+	raw := strings.Join([]string{
+		"__SLURM_MONITOR_BEGIN__",
+		"NodeName=node-a CPUAlloc=8 CPUEfctv=32 CPUTot=32 State=MIXED CfgTRES=cpu=32,gres/gpu=4 AllocTRES=cpu=8,gres/gpu=1",
+		"__SLURM_MONITOR_SPLIT__",
+		"1001|RUNNING|alice|gpu|8|20G|cpu=8,mem=20G,gres/gpu=1|None",
+		"1002|PENDING|bob|cpu|4|10G|cpu=4,mem=10G|Priority",
+	}, "\n")
+	collector := slurm.NewCollector(fakeTransport{result: transport.RunResult{Stdout: raw}}, 2*time.Second)
+
+	var out bytes.Buffer
+	cfg := config.Config{Once: true, JSON: true, Limit: 1, LimitSet: true}
+	if err := runOnceWithConfig(context.Background(), collector, "fake", cfg, &out); err != nil {
+		t.Fatalf("runOnceWithConfig JSON failed: %v", err)
+	}
+	var decoded snapshotJSON
+	if err := json.Unmarshal(out.Bytes(), &decoded); err != nil {
+		t.Fatalf("invalid JSON: %v", err)
+	}
+	if decoded.SchemaVersion != 1 || decoded.Users.Shown != 1 || decoded.Users.Total != 2 {
+		t.Fatalf("unexpected JSON output: %+v", decoded)
+	}
+}
+
+func TestFormatMemMB(t *testing.T) {
+	if got := formatMemMB(512); got != "512M" {
+		t.Fatalf("formatMemMB(512)=%q", got)
+	}
+	if got := formatMemMB(2048); got != "2.0G" {
+		t.Fatalf("formatMemMB(2048)=%q", got)
+	}
+	if got := formatMemMB(2 * 1024 * 1024); got != "2.0T" {
+		t.Fatalf("formatMemMB(2T)=%q", got)
 	}
 }
