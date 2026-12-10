@@ -1,17 +1,18 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"errors"
-	"io"
-	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/olliecrow/slurm_monitor/internal/config"
 	"github.com/olliecrow/slurm_monitor/internal/slurm"
 	"github.com/olliecrow/slurm_monitor/internal/transport"
+	"github.com/olliecrow/slurm_monitor/internal/tui"
 )
 
 type fakeTransport struct {
@@ -259,11 +260,11 @@ func TestRunOncePrintsQueueAndUserCPUAndGPUSplit(t *testing.T) {
 		result: transport.RunResult{Stdout: raw},
 	}, 2*time.Second)
 
-	out := captureStdout(t, func() {
-		if err := runOnce(context.Background(), collector, "fake"); err != nil {
-			t.Fatalf("expected nil error, got %v", err)
-		}
-	})
+	var buf bytes.Buffer
+	if err := runOnce(context.Background(), collector, "fake", &buf); err != nil {
+		t.Fatalf("expected nil error, got %v", err)
+	}
+	out := buf.String()
 
 	if !strings.Contains(out, "queue_jobs: running_cpu=0 running_gpu=1 pending_cpu=1 pending_gpu=0 other=0 total=2") {
 		t.Fatalf("expected queue cpu/gpu split in output, got: %q", out)
@@ -294,29 +295,122 @@ func TestRunOncePrintsQueueAndUserCPUAndGPUSplit(t *testing.T) {
 	}
 }
 
-func captureStdout(t *testing.T, fn func()) string {
-	t.Helper()
-	orig := os.Stdout
-	r, w, err := os.Pipe()
-	if err != nil {
-		t.Fatalf("pipe: %v", err)
-	}
-	os.Stdout = w
-	defer func() {
-		os.Stdout = orig
-	}()
+type deadlineInspectTransport struct {
+	observedRemaining time.Duration
+	hasDeadline       bool
+	stdout            string
+}
 
-	fn()
+func (d *deadlineInspectTransport) Run(ctx context.Context, _ string) (transport.RunResult, error) {
+	if deadline, ok := ctx.Deadline(); ok {
+		d.hasDeadline = true
+		d.observedRemaining = time.Until(deadline)
+	}
+	return transport.RunResult{Stdout: d.stdout}, nil
+}
 
-	if err := w.Close(); err != nil {
-		t.Fatalf("close write pipe: %v", err)
+func (d *deadlineInspectTransport) Describe() string {
+	return "deadline-inspector"
+}
+
+func TestRunOnceHonorsCommandTimeoutOverTwoMinutes(t *testing.T) {
+	raw := strings.Join([]string{
+		"__SLURM_MONITOR_BEGIN__",
+		"NodeName=node-a CPUAlloc=0 CPUEfctv=8 State=IDLE CfgTRES=cpu=8 AllocTRES=",
+		"__SLURM_MONITOR_SPLIT__",
+		"1001|RUNNING|alice|cpu|1|4G|cpu=1|None",
+	}, "\n")
+	tr := &deadlineInspectTransport{stdout: raw}
+	collector := slurm.NewCollector(tr, 3*time.Minute)
+
+	var buf bytes.Buffer
+	if err := runOnce(context.Background(), collector, "fake", &buf); err != nil {
+		t.Fatalf("expected nil error, got %v", err)
 	}
-	out, err := io.ReadAll(r)
+	if !tr.hasDeadline {
+		t.Fatal("expected collector to set command timeout deadline on context")
+	}
+	if tr.observedRemaining <= 2*time.Minute {
+		t.Fatalf("expected --command-timeout 3m to exceed 2m without hardcoded cap, got %v", tr.observedRemaining)
+	}
+}
+
+func TestRunOnceFailsFastOnTransientPreflightError(t *testing.T) {
+	tr := &scriptedTransport{
+		responses: []transportResponse{
+			{err: &transport.RunError{Stderr: "Connection timed out", ExitCode: 255, Err: errors.New("exit status 255")}},
+			{},
+		},
+	}
+
+	var stdout, stderr bytes.Buffer
+	err := runMonitorWithDeps(config.Config{
+		Command:        config.CommandMonitor,
+		Mode:           config.ModeRemote,
+		Target:         "cluster",
+		Once:           true,
+		CommandTimeout: time.Second,
+		Refresh:        time.Second,
+	}, monitorDeps{
+		buildTransport: func(config.Config) (transport.Transport, error) { return tr, nil },
+		stdout:         &stdout,
+		stderr:         &stderr,
+	})
+	if err == nil {
+		t.Fatal("expected --once to fail fast on transient preflight error")
+	}
+	if tr.calls != 1 {
+		t.Fatalf("expected --once preflight to run once without retrying, got %d calls", tr.calls)
+	}
+}
+
+type blockingShutdownTransport struct {
+	collectStarted chan struct{}
+	collectExited  atomic.Bool
+}
+
+func (b *blockingShutdownTransport) Run(ctx context.Context, command string) (transport.RunResult, error) {
+	if strings.Contains(command, "__SLURM_MONITOR_MISSING__") {
+		return transport.RunResult{}, nil
+	}
+	select {
+	case b.collectStarted <- struct{}{}:
+	default:
+	}
+	<-ctx.Done()
+	time.Sleep(30 * time.Millisecond)
+	b.collectExited.Store(true)
+	return transport.RunResult{}, ctx.Err()
+}
+
+func (b *blockingShutdownTransport) Describe() string {
+	return "blocking-shutdown"
+}
+
+func TestAppRunWaitsForLoopShutdown(t *testing.T) {
+	tr := &blockingShutdownTransport{
+		collectStarted: make(chan struct{}, 1),
+	}
+
+	var stdout, stderr bytes.Buffer
+	err := runMonitorWithDeps(config.Config{
+		Command:        config.CommandMonitor,
+		Mode:           config.ModeLocal,
+		Refresh:        time.Second,
+		CommandTimeout: 5 * time.Second,
+	}, monitorDeps{
+		buildTransport: func(config.Config) (transport.Transport, error) { return tr, nil },
+		runTUI: func(tui.Model) error {
+			<-tr.collectStarted
+			return nil
+		},
+		stdout: &stdout,
+		stderr: &stderr,
+	})
 	if err != nil {
-		t.Fatalf("read pipe: %v", err)
+		t.Fatalf("expected clean exit, got %v", err)
 	}
-	if err := r.Close(); err != nil {
-		t.Fatalf("close read pipe: %v", err)
+	if !tr.collectExited.Load() {
+		t.Fatal("expected runMonitorWithDeps to wait for loop.Run shutdown before returning")
 	}
-	return string(out)
 }

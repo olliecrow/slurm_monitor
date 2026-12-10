@@ -7,6 +7,8 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
+	"syscall"
 	"time"
 
 	"github.com/olliecrow/slurm_monitor/internal/config"
@@ -36,10 +38,16 @@ func defaultDoctorDeps() doctorDeps {
 }
 
 func RunDoctor(cfg config.Config, out io.Writer) error {
-	return runDoctorWithDeps(cfg, out, defaultDoctorDeps())
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return runDoctorWithDepsContext(ctx, cfg, out, defaultDoctorDeps())
 }
 
 func runDoctorWithDeps(cfg config.Config, out io.Writer, deps doctorDeps) error {
+	return runDoctorWithDepsContext(context.Background(), cfg, out, deps)
+}
+
+func runDoctorWithDepsContext(ctx context.Context, cfg config.Config, out io.Writer, deps doctorDeps) error {
 	target := "local"
 	if cfg.Mode == config.ModeRemote {
 		target = cfg.Target
@@ -49,7 +57,7 @@ func runDoctorWithDeps(cfg config.Config, out io.Writer, deps doctorDeps) error 
 	fmt.Fprintf(out, "mode: %s\n", cfg.Mode)
 	fmt.Fprintf(out, "target: %s\n\n", transport.CleanText(target))
 
-	checks := buildDoctorChecks(cfg, deps)
+	checks := buildDoctorChecks(ctx, cfg, deps)
 	failed := false
 	for _, check := range checks {
 		if check.err != nil {
@@ -69,7 +77,7 @@ func runDoctorWithDeps(cfg config.Config, out io.Writer, deps doctorDeps) error 
 	return nil
 }
 
-func buildDoctorChecks(cfg config.Config, deps doctorDeps) []doctorCheck {
+func buildDoctorChecks(parentCtx context.Context, cfg config.Config, deps doctorDeps) []doctorCheck {
 	checks := make([]doctorCheck, 0, 8)
 
 	appendToolCheck := func(scope string, tool string) {
@@ -148,7 +156,7 @@ func buildDoctorChecks(cfg config.Config, deps doctorDeps) []doctorCheck {
 	if ssh, ok := tr.(*transport.SSHTransport); ok {
 		checks = append(checks, doctorCheck{name: "ssh multiplexing", detail: transport.CleanText(ssh.MultiplexingStatus())})
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), cfg.CommandTimeout)
+	ctx, cancel := context.WithTimeout(parentCtx, cfg.CommandTimeout)
 	defer cancel()
 
 	if err := deps.checkAvailability(ctx, tr, cfg.CommandTimeout); err != nil {
