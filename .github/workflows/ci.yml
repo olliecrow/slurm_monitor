@@ -8,7 +8,6 @@ on:
   push:
     branches:
       - main
-      - olliecrow/ci-staging
 
 permissions:
   contents: read
@@ -51,13 +50,14 @@ jobs:
         run: go vet ./...
 
       - name: Check known vulnerabilities
-        run: go run golang.org/x/vuln/cmd/govulncheck@v1.9.0 ./...
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
 
       - name: Build supported platforms
         run: |
-          GOOS=linux GOARCH=amd64 go build -o /tmp/slurm-monitor-linux-amd64 ./cmd/slurm-monitor
-          GOOS=darwin GOARCH=amd64 go build -o /tmp/slurm-monitor-darwin-amd64 ./cmd/slurm-monitor
-          GOOS=darwin GOARCH=arm64 go build -o /tmp/slurm-monitor-darwin-arm64 ./cmd/slurm-monitor
+          GOOS=linux GOARCH=amd64 go build -o "${RUNNER_TEMP}/slurm-monitor-linux-amd64" ./cmd/slurm-monitor
+          GOOS=linux GOARCH=arm64 go build -o "${RUNNER_TEMP}/slurm-monitor-linux-arm64" ./cmd/slurm-monitor
+          GOOS=darwin GOARCH=amd64 go build -o "${RUNNER_TEMP}/slurm-monitor-darwin-amd64" ./cmd/slurm-monitor
+          GOOS=darwin GOARCH=arm64 go build -o "${RUNNER_TEMP}/slurm-monitor-darwin-arm64" ./cmd/slurm-monitor
 
   security:
     if: github.event_name != 'schedule' && github.event_name != 'workflow_dispatch'
