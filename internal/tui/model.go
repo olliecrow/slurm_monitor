@@ -306,8 +306,9 @@ func (m Model) renderHeader(now time.Time) string {
 		candidates = []string{
 			title + "  " + source + "  " + filter + "  " + age + "  " + clock,
 			title + "  " + filter + "  " + age + "  " + clock,
-			title + "  " + source + "  " + age + "  " + clock,
 			title + "  " + filter + "  " + age,
+			title + "  " + filter,
+			title + "  " + source + "  " + age + "  " + clock,
 			title + "  " + age + "  " + clock,
 			title + "  " + age,
 			title,

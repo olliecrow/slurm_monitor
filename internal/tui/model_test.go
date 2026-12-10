@@ -1245,6 +1245,57 @@ func TestHeaderFilterSummaryDegradesGracefully(t *testing.T) {
 	}
 }
 
+func TestHeaderPreservesFilterBadgeBeforeDroppingClock(t *testing.T) {
+	m := seededModel()
+	m.styles = defaultStyles(true)
+	m.filterSummary = "partition=gpu,debug,preempt user=alice,bob"
+
+	// At medium width (90 cols), source and clock do not fit alongside the
+	// multi-value filter badge, so source and clock drop before the filter.
+	m.width = 90
+	medium := m.renderHeader(m.now)
+	if lipgloss.Width(medium) > m.width {
+		t.Fatalf("expected medium header to fit width %d, got %d (%q)", m.width, lipgloss.Width(medium), medium)
+	}
+	for _, want := range []string{"SLURM MONITOR", "[partition=gpu,debug,preempt user=alice,bob]", "updated <1s ago", "connected"} {
+		if !strings.Contains(medium, want) {
+			t.Fatalf("expected medium header to preserve %q, got: %q", want, medium)
+		}
+	}
+	for _, omit := range []string{"ssh:cluster_alias", "10:00:00"} {
+		if strings.Contains(medium, omit) {
+			t.Fatalf("expected medium header to drop %q before dropping filter, got: %q", omit, medium)
+		}
+	}
+
+	// At tighter width (80 cols), age drops before the active filter badge.
+	m.width = 80
+	tight := m.renderHeader(m.now)
+	if lipgloss.Width(tight) > m.width {
+		t.Fatalf("expected tight header to fit width %d, got %d (%q)", m.width, lipgloss.Width(tight), tight)
+	}
+	for _, want := range []string{"SLURM MONITOR", "[partition=gpu,debug,preempt user=alice,bob]", "connected"} {
+		if !strings.Contains(tight, want) {
+			t.Fatalf("expected tight header to preserve %q, got: %q", want, tight)
+		}
+	}
+	for _, omit := range []string{"ssh:cluster_alias", "10:00:00", "updated <1s ago"} {
+		if strings.Contains(tight, omit) {
+			t.Fatalf("expected tight header to drop %q before dropping filter, got: %q", omit, tight)
+		}
+	}
+
+	// At very narrow width (45 cols), filter drops cleanly while status remains.
+	m.width = 45
+	narrow := m.renderHeader(m.now)
+	if lipgloss.Width(narrow) > m.width || !strings.Contains(narrow, "connected") {
+		t.Fatalf("expected narrow header to drop filter cleanly and keep status, got: %q", narrow)
+	}
+	if strings.Contains(narrow, "[partition=") {
+		t.Fatalf("expected very narrow header to drop filter completely, got: %q", narrow)
+	}
+}
+
 func TestReadOnlyKeybindingsAndChannelClosed(t *testing.T) {
 	refreshCh := make(chan struct{}, 1)
 	updates := make(chan monitor.Update, 2)

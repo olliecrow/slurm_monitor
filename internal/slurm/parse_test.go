@@ -518,6 +518,79 @@ func TestRootJobIDAndNumericValidation(t *testing.T) {
 	if !isNumericJobID("12345") {
 		t.Fatalf("expected isNumericJobID to accept digits")
 	}
+
+	tests := []struct {
+		raw       string
+		wantRoot  string
+		wantValid bool
+	}{
+		{raw: "12345", wantRoot: "12345", wantValid: true},
+		{raw: "12345_3", wantRoot: "12345", wantValid: true},
+		{raw: "12345_[1-4]", wantRoot: "12345", wantValid: true},
+		{raw: "12345+0", wantRoot: "12345+0", wantValid: true},
+		{raw: "12345+1.batch", wantRoot: "12345+1", wantValid: true},
+		{raw: "12345_3+0", wantRoot: "12345+0", wantValid: true},
+		{raw: "12345_3+1", wantRoot: "12345+1", wantValid: true},
+		{raw: "12345_[1-4]+1", wantRoot: "12345+1", wantValid: true},
+		{raw: "12345_3+1.batch", wantRoot: "12345+1", wantValid: true},
+		{raw: "12345+0_3", wantRoot: "12345+0_3", wantValid: false},
+		{raw: "12345_3+abc", wantRoot: "12345+abc", wantValid: false},
+		{raw: "12345_3+", wantRoot: "12345+", wantValid: false},
+		{raw: "12345_3+1+2", wantRoot: "12345+1+2", wantValid: false},
+		{raw: "12345_3+1_2", wantRoot: "12345+1_2", wantValid: false},
+	}
+	for _, tt := range tests {
+		got := rootJobID(tt.raw)
+		if got != tt.wantRoot {
+			t.Fatalf("rootJobID(%q)=%q want=%q", tt.raw, got, tt.wantRoot)
+		}
+		if valid := isValidJobRootID(got); valid != tt.wantValid {
+			t.Fatalf("isValidJobRootID(rootJobID(%q))=%t (root=%q) want=%t", tt.raw, valid, got, tt.wantValid)
+		}
+	}
+}
+
+func TestHetJobArrayKeepsSeparateProbeRootsAndJobGroups(t *testing.T) {
+	raw := strings.Join([]string{
+		"12345_3+0|PENDING|alice|gpu|4|16G|N/A|Resources",
+		"12345_4+0|PENDING|alice|gpu|4|16G|N/A|Resources",
+		"12345_3+1|PENDING|alice|gpu|4|16G|N/A|Resources",
+		"12345_4+1|PENDING|alice|gpu|4|16G|N/A|Resources",
+	}, "\n")
+
+	roots := extractPendingJobRoots(raw)
+	if len(roots) != 2 || roots[0] != "12345+0" || roots[1] != "12345+1" {
+		t.Fatalf("expected separate pending probe roots [12345+0 12345+1], got %v", roots)
+	}
+
+	data, err := parseQueueLines(raw, map[string]int{
+		"12345+0": 2,
+		"12345+1": 0,
+	})
+	if err != nil {
+		t.Fatalf("expected no error, got %v", err)
+	}
+	if data.Queue.PendingGPUJobs != 2 || data.Queue.PendingCPUJobs != 2 || data.Queue.ResourceLoad.PendingGPU != 4 {
+		t.Fatalf("unexpected het job-array queue totals: %+v", data.Queue)
+	}
+	if len(data.Jobs) != 2 {
+		t.Fatalf("expected 2 separate grouped jobs for het components, got %d (%+v)", len(data.Jobs), data.Jobs)
+	}
+	jobsByID := make(map[string]JobSummary, len(data.Jobs))
+	for _, job := range data.Jobs {
+		jobsByID[job.JobID] = job
+	}
+	comp0, ok0 := jobsByID["12345+0"]
+	comp1, ok1 := jobsByID["12345+1"]
+	if !ok0 || !ok1 {
+		t.Fatalf("expected job groups 12345+0 and 12345+1, got %+v", jobsByID)
+	}
+	if comp0.Tasks != 2 || comp0.CPU != 8 || comp0.GPU != 4 {
+		t.Fatalf("unexpected 12345+0 group totals: %+v", comp0)
+	}
+	if comp1.Tasks != 2 || comp1.CPU != 8 || comp1.GPU != 0 {
+		t.Fatalf("unexpected 12345+1 group totals: %+v", comp1)
+	}
 }
 
 func BenchmarkParseQueueLines10k(b *testing.B) {

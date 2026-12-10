@@ -409,8 +409,13 @@ func rootJobID(jobID string) string {
 	if jobID == "" {
 		return ""
 	}
-	if idx := strings.IndexByte(jobID, '_'); idx > 0 {
-		jobID = jobID[:idx]
+	if idx := strings.IndexByte(jobID, '_'); idx > 0 && strings.IndexByte(jobID[:idx], '+') < 0 {
+		base := strings.TrimSpace(jobID[:idx])
+		if plusIdx := strings.IndexByte(jobID[idx+1:], '+'); plusIdx >= 0 {
+			jobID = base + jobID[idx+1+plusIdx:]
+		} else {
+			jobID = base
+		}
 	}
 	if idx := strings.IndexByte(jobID, '.'); idx > 0 {
 		jobID = jobID[:idx]
