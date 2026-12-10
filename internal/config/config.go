@@ -47,6 +47,7 @@ type Config struct {
 	Partitions     []string
 	Users          []string
 	Duration       time.Duration
+	Version        bool
 }
 
 type csvFilterFlag struct {
@@ -77,7 +78,10 @@ func (f *csvFilterFlag) Set(raw string) error {
 	return nil
 }
 
-var ErrHelpRequested = errors.New("help requested")
+var (
+	ErrHelpRequested    = errors.New("help requested")
+	ErrVersionRequested = errors.New("version requested")
+)
 
 func defaultConfig() Config {
 	return Config{
@@ -106,8 +110,20 @@ func newFlagSet(cfg *Config) *flag.FlagSet {
 	fs.Var(&csvFilterFlag{flagName: "partition", values: &cfg.Partitions}, "partition", "comma-separated `list` of partitions to include (client-side filter)")
 	fs.Var(&csvFilterFlag{flagName: "user", values: &cfg.Users}, "user", "comma-separated `list` of users to include (client-side filter)")
 	fs.DurationVar(&cfg.Duration, "duration", 0, "optional total runtime limit; 0 means run until interrupted")
+	fs.BoolVar(&cfg.Version, "version", false, "print version information and exit")
 
 	return fs
+}
+
+// FlagNames returns all registered CLI flags in deterministic order with "--" prefixes.
+func FlagNames() []string {
+	cfg := defaultConfig()
+	fs := newFlagSet(&cfg)
+	var names []string
+	fs.VisitAll(func(f *flag.Flag) {
+		names = append(names, "--"+f.Name)
+	})
+	return names
 }
 
 func HelpText() string {
@@ -207,6 +223,9 @@ func ParseArgs(args []string) (Config, error) {
 				return Config{}, ErrHelpRequested
 			}
 			return Config{}, err
+		}
+		if cfg.Version {
+			return Config{}, ErrVersionRequested
 		}
 		args = args[n:]
 	}

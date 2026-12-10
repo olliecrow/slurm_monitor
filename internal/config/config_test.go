@@ -316,3 +316,29 @@ func TestParseArgsPartitionAndUserFilters(t *testing.T) {
 		}
 	}
 }
+
+func TestParseArgsVersionRequestedAndFlagNames(t *testing.T) {
+	if _, err := ParseArgs([]string{"--version"}); !errors.Is(err, ErrVersionRequested) {
+		t.Fatalf("expected ErrVersionRequested, got %v", err)
+	}
+	if _, err := ParseArgs([]string{"doctor", "--version"}); !errors.Is(err, ErrVersionRequested) {
+		t.Fatalf("expected ErrVersionRequested for doctor --version, got %v", err)
+	}
+	names := FlagNames()
+	if len(names) == 0 {
+		t.Fatal("expected non-empty FlagNames")
+	}
+	want := []string{"--refresh", "--json", "--limit", "--partition", "--user", "--version"}
+	for _, w := range want {
+		found := false
+		for _, got := range names {
+			if got == w {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("FlagNames() missing %q: %v", w, names)
+		}
+	}
+}
