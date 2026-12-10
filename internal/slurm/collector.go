@@ -16,13 +16,23 @@ const (
 	// TRES values. The trailing colons prevent -O from truncating TRES and reasons.
 	combinedCollectCommand = `printf '__SLURM_MONITOR_BEGIN__\n' && scontrol show nodes --oneliner && printf '\n__SLURM_MONITOR_SPLIT__\n' && squeue -h -r -O "JobID:|,State:|,UserName:|,Partition:|,NumCPUs:|,MinMemory:|,tres-alloc:|,Reason:|"`
 
+	jobProbeMarker = "__SLURM_MONITOR_JOB__"
+
 	maxPendingGPUProbesPerCollect = 4
+	maxPendingGPUProbeSkipPolls   = 8
 )
+
+type probeFailureState struct {
+	failures  int
+	retryPoll uint64
+}
 
 type Collector struct {
 	transport                transport.Transport
 	commandTimeout           time.Duration
 	pendingGPUCountByJobRoot map[string]int
+	pendingGPUProbeFailed    map[string]probeFailureState
+	probeCollectSeq          uint64
 }
 
 func NewCollector(t transport.Transport, commandTimeout time.Duration) *Collector {
@@ -30,6 +40,7 @@ func NewCollector(t transport.Transport, commandTimeout time.Duration) *Collecto
 		transport:                t,
 		commandTimeout:           commandTimeout,
 		pendingGPUCountByJobRoot: make(map[string]int),
+		pendingGPUProbeFailed:    make(map[string]probeFailureState),
 	}
 }
 
@@ -66,6 +77,7 @@ func (c *Collector) Collect(ctx context.Context) (Snapshot, error) {
 }
 
 func splitCombinedOutput(raw string) (nodes string, queue string, err error) {
+	raw = strings.ReplaceAll(raw, "\r\n", "\n")
 	_, raw, found := strings.Cut(raw, "__SLURM_MONITOR_BEGIN__\n")
 	if !found {
 		return "", "", fmt.Errorf("unexpected collector output format: begin marker missing")
@@ -90,50 +102,162 @@ func (c *Collector) runWithTimeout(ctx context.Context, command string) (string,
 }
 
 func (c *Collector) fillPendingGPURequestCache(ctx context.Context, queueRaw string) {
+	if c.pendingGPUCountByJobRoot == nil {
+		c.pendingGPUCountByJobRoot = make(map[string]int)
+	}
+	if c.pendingGPUProbeFailed == nil {
+		c.pendingGPUProbeFailed = make(map[string]probeFailureState)
+	}
+	c.probeCollectSeq++
+
 	roots := extractPendingJobRoots(queueRaw)
 	active := make(map[string]struct{}, len(roots))
-	probes := 0
 	for _, root := range roots {
 		active[root] = struct{}{}
+	}
+	defer func() {
+		for root := range c.pendingGPUCountByJobRoot {
+			if _, ok := active[root]; !ok {
+				delete(c.pendingGPUCountByJobRoot, root)
+			}
+		}
+		for root := range c.pendingGPUProbeFailed {
+			if _, ok := active[root]; !ok {
+				delete(c.pendingGPUProbeFailed, root)
+			}
+		}
+	}()
+
+	batch := c.selectPendingGPUProbeBatch(roots)
+	if len(batch) == 0 || c.transport == nil {
+		return
+	}
+
+	raw, err := c.runWithTimeout(ctx, buildBatchedJobProbeCommand(batch))
+	if err != nil {
+		return
+	}
+
+	results := parseBatchedJobProbes(raw, batch)
+	for _, root := range batch {
+		if res, ok := results[root]; ok && res.found {
+			c.pendingGPUCountByJobRoot[root] = res.gpuCount
+			delete(c.pendingGPUProbeFailed, root)
+			continue
+		}
+		state := c.pendingGPUProbeFailed[root]
+		state.failures++
+		skipPolls := min(1<<min(state.failures-1, 3), maxPendingGPUProbeSkipPolls)
+		state.retryPoll = c.probeCollectSeq + uint64(skipPolls) + 1
+		c.pendingGPUProbeFailed[root] = state
+	}
+}
+
+func (c *Collector) selectPendingGPUProbeBatch(roots []string) []string {
+	var fresh []string
+	var retry []string
+	for _, root := range roots {
 		if _, ok := c.pendingGPUCountByJobRoot[root]; ok {
 			continue
 		}
-		if probes >= maxPendingGPUProbesPerCollect {
+		if !isValidJobRootID(root) {
 			continue
 		}
-		probes++
-		gpuCount, err := c.jobRootRequestsGPU(ctx, root)
-		if err != nil {
-			if ctx.Err() != nil {
-				break
+		failState, failed := c.pendingGPUProbeFailed[root]
+		if !failed {
+			fresh = append(fresh, root)
+			continue
+		}
+		if c.probeCollectSeq >= failState.retryPoll {
+			retry = append(retry, root)
+		}
+	}
+
+	if len(retry) > 1 {
+		sort.Slice(retry, func(i, j int) bool {
+			fi := c.pendingGPUProbeFailed[retry[i]].failures
+			fj := c.pendingGPUProbeFailed[retry[j]].failures
+			if fi != fj {
+				return fi < fj
+			}
+			return retry[i] < retry[j]
+		})
+	}
+
+	batch := make([]string, 0, maxPendingGPUProbesPerCollect)
+	for _, root := range fresh {
+		if len(batch) >= maxPendingGPUProbesPerCollect {
+			return batch
+		}
+		batch = append(batch, root)
+	}
+	for _, root := range retry {
+		if len(batch) >= maxPendingGPUProbesPerCollect {
+			return batch
+		}
+		batch = append(batch, root)
+	}
+	return batch
+}
+
+func buildBatchedJobProbeCommand(roots []string) string {
+	return fmt.Sprintf(
+		`for j in %s; do printf '%s%%s\n' "$j"; scontrol show job -o "$j" 2>/dev/null || true; done`,
+		strings.Join(roots, " "),
+		jobProbeMarker,
+	)
+}
+
+type jobProbeResult struct {
+	found    bool
+	gpuCount int
+}
+
+func parseBatchedJobProbes(raw string, requested []string) map[string]jobProbeResult {
+	raw = strings.ReplaceAll(raw, "\r\n", "\n")
+	allowed := make(map[string]struct{}, len(requested))
+	for _, root := range requested {
+		allowed[root] = struct{}{}
+	}
+
+	results := make(map[string]jobProbeResult, len(requested))
+	currentRoot := ""
+	for line := range strings.SplitSeq(raw, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		if strings.HasPrefix(trimmed, jobProbeMarker) {
+			candidate := strings.TrimPrefix(trimmed, jobProbeMarker)
+			if _, ok := allowed[candidate]; ok {
+				currentRoot = candidate
+			} else {
+				currentRoot = ""
 			}
 			continue
 		}
-		c.pendingGPUCountByJobRoot[root] = gpuCount
-	}
-	for root := range c.pendingGPUCountByJobRoot {
-		if _, ok := active[root]; !ok {
-			delete(c.pendingGPUCountByJobRoot, root)
+		if currentRoot == "" {
+			continue
+		}
+		hasJobID := strings.Contains(trimmed, "JobId=")
+		reqTRES := extractReqTRES(trimmed)
+		if !hasJobID && reqTRES == "" {
+			continue
+		}
+		res := results[currentRoot]
+		gpuCount := parseGPUCount(reqTRES)
+		if !res.found || (res.gpuCount == 0 && gpuCount > 0) {
+			res.found = true
+			res.gpuCount = gpuCount
+			results[currentRoot] = res
 		}
 	}
-}
-
-func (c *Collector) jobRootRequestsGPU(ctx context.Context, root string) (int, error) {
-	if !isNumericJobID(root) {
-		return 0, fmt.Errorf("invalid job root id %q", root)
-	}
-	raw, err := c.runWithTimeout(ctx, fmt.Sprintf("scontrol show job -o %s", root))
-	if err != nil {
-		return 0, err
-	}
-	reqTRES := extractReqTRES(raw)
-	return parseGPUCount(reqTRES), nil
+	return results
 }
 
 func extractPendingJobRoots(queueRaw string) []string {
-	lines := strings.Split(queueRaw, "\n")
 	set := make(map[string]struct{})
-	for _, line := range lines {
+	for line := range strings.SplitSeq(queueRaw, "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" {
 			continue
@@ -175,6 +299,17 @@ func extractReqTRES(raw string) string {
 		return ""
 	}
 	return fields[0]
+}
+
+func isValidJobRootID(id string) bool {
+	base, offset, hasPlus := strings.Cut(id, "+")
+	if !isNumericJobID(base) {
+		return false
+	}
+	if !hasPlus {
+		return true
+	}
+	return isNumericJobID(offset)
 }
 
 func isNumericJobID(id string) bool {
