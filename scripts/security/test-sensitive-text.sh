@@ -35,7 +35,7 @@ assert_blocked_without_exposure() {
     echo "expected ${label} policy self-test failure did not occur" >&2
     exit 1
   fi
-  if grep -Fq "$private_value" "$output_file"; then
+  if grep -Fq -- "$private_value" "$output_file"; then
     echo "sensitive-text checker exposed ${label} content" >&2
     exit 1
   fi
@@ -111,6 +111,14 @@ printf '%s\n' 'class="task-list-item"' 'class="task-list-item-checkbox-v2"' \
   'the risk-assessment-for-new-users doc' 'see desk-booking_service_module' \
   "xxghp_${alnum}" "XAKIA$(printf 'Q7%.0s' {1..8})" >"$tmp_dir/prose.txt"
 bash "$checker" --context=policy-selftest "$tmp_dir/prose.txt"
+
+# Synthetic PEM private-key headers must be blocked without exposing content.
+for pem_kind in "" "RSA " "OPENSSH " "EC "; do
+  pem_value="-----BEGIN ${pem_kind}"
+  pem_value+="PRIVATE KEY-----"
+  printf '%s\n' "$pem_value" >"$tmp_dir/pem.txt"
+  assert_blocked_without_exposure "$tmp_dir/pem.txt" "$pem_value" "PEM private key header"
+done
 
 # A block names the file and line, not the value.
 value="sk-proj-${body}"

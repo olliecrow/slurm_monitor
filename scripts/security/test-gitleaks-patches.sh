@@ -3,7 +3,7 @@ set -euo pipefail
 repo_root="$(git rev-parse --show-toplevel)"
 wrapper="${1:-$repo_root/scripts/security/gitleaks-range.sh}"
 root="$(mktemp -d)"
-trap 'ls -ld -- "$root"; rm -r -- "$root"' EXIT
+trap 'rm -rf -- "$root"' EXIT
 mkdir "$root/bin"
 cat >"$root/bin/gitleaks" <<'MOCK'
 #!/usr/bin/env bash
@@ -74,6 +74,5 @@ for kind in deletion rename mode empty binary attribute cancelled merge; do
       fi ;;
   esac
   echo "$kind passed"
-  ls -ld -- "$root/repo"
-  rm -r -- "$root/repo"
+  rm -rf -- "$root/repo"
 done

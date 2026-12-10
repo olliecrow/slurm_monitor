@@ -2,7 +2,7 @@
 set -euo pipefail
 script="$(pwd)/scripts/security/ci-range.sh"
 root=$(mktemp -d)
-trap 'rm -r "$root"' EXIT
+trap 'rm -rf "$root"' EXIT
 git -C "$root" init -q
 git -C "$root" -c user.name=Test -c user.email=test@users.noreply.github.com commit -q --allow-empty -m base
 base=$(git -C "$root" rev-parse HEAD)

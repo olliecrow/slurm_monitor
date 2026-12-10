@@ -18,6 +18,7 @@ secret_assignment_regex='([Aa][Pp][Ii][_-]?[Kk][Ee][Yy]|[Tt][Oo][Kk][Ee][Nn]|[Pp
 # A left boundary keeps a token prefix from matching inside a word such as
 # "task-list". Only the known sk- prefixes allow "_" and "-" in the body.
 known_token_regex='(^|[^A-Za-z0-9_-])((ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|sk-(ant-(oat01|api03)-[A-Za-z0-9_-]{20,}|proj-[A-Za-z0-9_-]{20,}|[A-Za-z0-9]{20,})|eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{20,})'
+pem_private_key_regex='-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----'
 email_regex='[A-Za-z0-9.!#$%&*+/=?^_{}|~-]+@[A-Za-z0-9][A-Za-z0-9.-]*\.[A-Za-z][A-Za-z]+'
 allowed_email_regex='([^@]+@([A-Za-z0-9-]+\.)*(example\.com|example\.net|example\.org|users\.noreply\.github\.com|noreply\.github\.com)|noreply@github\.com)'
 labelled_phone_regex='([Pp][Hh][Oo][Nn][Ee]|[Mm][Oo][Bb][Ii][Ll][Ee]|[Tt][Ee][Ll]([Ee][Pp][Hh][Oo][Nn][Ee])?)([[:space:]]+[Nn][Uu][Mm][Bb][Ee][Rr])?[[:space:]]*[:=][[:space:]]*[+]?([0-9][[:space:].()-]*){7,}'
@@ -91,6 +92,8 @@ for target in "$@"; do
   report "credential-like assignment" "$lines"
   lines="$(match_lines "$known_token_regex" "$target")" || fail_scan
   report "known token format" "$lines"
+  lines="$(match_lines "$pem_private_key_regex" "$target")" || fail_scan
+  report "PEM private key header" "$lines"
   lines="$(disallowed_match_lines "$email_regex" "$allowed_email_regex" "$target")" || fail_scan
   report "personal email address" "$lines"
   lines="$(match_lines "$labelled_phone_regex" "$target")" || fail_scan
