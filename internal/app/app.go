@@ -102,7 +102,8 @@ func runMonitorWithDeps(cfg config.Config, deps monitorDeps) error {
 	sigCtx, stopSignals := signal.NotifyContext(runCtx, os.Interrupt, syscall.SIGTERM)
 
 	source := transport.CleanText(tr.Describe())
-	collector := slurm.NewCollector(tr, cfg.CommandTimeout)
+	filter := scopeFilterFromConfig(cfg)
+	collector := slurm.NewCollectorWithFilter(tr, cfg.CommandTimeout, filter)
 	if cfg.Once {
 		defer stopSignals()
 		if err := checkSlurmAvailability(sigCtx, tr, cfg.CommandTimeout); err != nil {
@@ -129,16 +130,24 @@ func runMonitorWithDeps(cfg config.Config, deps monitorDeps) error {
 	}()
 
 	model := tui.NewModel(tui.Options{
-		Source:  source,
-		Compact: cfg.Compact,
-		NoColor: cfg.NoColor,
-		Updates: updates,
+		Source:        source,
+		FilterSummary: filter.Summary(),
+		Compact:       cfg.Compact,
+		NoColor:       cfg.NoColor,
+		Updates:       updates,
 	})
 
 	runErr := deps.runTUI(model)
 	cancel()
 	<-loopDone
 	return runErr
+}
+
+func scopeFilterFromConfig(cfg config.Config) slurm.ScopeFilter {
+	return slurm.ScopeFilter{
+		Partitions: cfg.Partitions,
+		Users:      cfg.Users,
+	}
 }
 
 func monitorDurationExpired(cfg config.Config, ctx context.Context) bool {

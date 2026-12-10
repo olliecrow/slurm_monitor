@@ -63,6 +63,7 @@ type Snapshot struct {
 	Users          []UserSummary
 	PendingReasons []PendingReasonSummary
 	Jobs           []JobSummary
+	Filter         ScopeFilter
 	CollectedAt    time.Time
 }
 

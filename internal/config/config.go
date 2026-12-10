@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -43,7 +44,37 @@ type Config struct {
 	JSON           bool
 	Limit          int
 	LimitSet       bool
+	Partitions     []string
+	Users          []string
 	Duration       time.Duration
+}
+
+type csvFilterFlag struct {
+	flagName string
+	values   *[]string
+}
+
+func (f *csvFilterFlag) String() string {
+	if f == nil || f.values == nil {
+		return ""
+	}
+	return strings.Join(*f.values, ",")
+}
+
+func (f *csvFilterFlag) Set(raw string) error {
+	if strings.ContainsFunc(raw, unicode.IsControl) {
+		return fmt.Errorf("--%s must not contain control characters", f.flagName)
+	}
+	for part := range strings.SplitSeq(raw, ",") {
+		token := strings.TrimSpace(part)
+		if token == "" {
+			return fmt.Errorf("--%s must not contain empty values", f.flagName)
+		}
+		if !slices.Contains(*f.values, token) {
+			*f.values = append(*f.values, token)
+		}
+	}
+	return nil
 }
 
 var ErrHelpRequested = errors.New("help requested")
@@ -72,6 +103,8 @@ func newFlagSet(cfg *Config) *flag.FlagSet {
 	fs.BoolVar(&cfg.Once, "once", false, "collect one snapshot, print summary, and exit")
 	fs.BoolVar(&cfg.JSON, "json", false, "emit structured JSON output (supported with --once and doctor)")
 	fs.IntVar(&cfg.Limit, "limit", 0, "max rows per section in --once output (0 = unlimited; default 10 for text, unlimited for JSON)")
+	fs.Var(&csvFilterFlag{flagName: "partition", values: &cfg.Partitions}, "partition", "comma-separated `list` of partitions to include (client-side filter)")
+	fs.Var(&csvFilterFlag{flagName: "user", values: &cfg.Users}, "user", "comma-separated `list` of users to include (client-side filter)")
 	fs.DurationVar(&cfg.Duration, "duration", 0, "optional total runtime limit; 0 means run until interrupted")
 
 	return fs
@@ -119,6 +152,7 @@ func HelpText() string {
 	b.WriteString("  slurm-monitor --once cluster_alias\n")
 	b.WriteString("  slurm-monitor --once --json cluster_alias\n")
 	b.WriteString("  slurm-monitor --once --limit 25 cluster_alias\n")
+	b.WriteString("  slurm-monitor --partition gpu --user alice cluster_alias\n")
 	b.WriteString("  slurm-monitor --duration 30m cluster_alias\n")
 	b.WriteString("  slurm-monitor doctor cluster_alias\n")
 	b.WriteString("  slurm-monitor dry-run --once cluster_alias\n")

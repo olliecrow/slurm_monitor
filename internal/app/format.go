@@ -21,6 +21,7 @@ type snapshotJSON struct {
 	SchemaVersion      int                    `json:"schema_version"`
 	Source             string                 `json:"source"`
 	CollectedAt        string                 `json:"collected_at"`
+	Filters            *filtersJSON           `json:"filters,omitempty"`
 	QueueJobs          queueJobsJSON          `json:"queue_jobs"`
 	QueueResources     queueResourcesJSON     `json:"queue_resources"`
 	AvailableResources availableResourcesJSON `json:"available_resources"`
@@ -28,6 +29,11 @@ type snapshotJSON struct {
 	Users              userListJSON           `json:"users"`
 	PendingReasons     pendingReasonListJSON  `json:"pending_reasons"`
 	Jobs               jobListJSON            `json:"jobs"`
+}
+
+type filtersJSON struct {
+	Partitions []string `json:"partitions"`
+	Users      []string `json:"users"`
 }
 
 type queueJobsJSON struct {
@@ -146,6 +152,9 @@ func writeSnapshotText(out io.Writer, source string, snapshot slurm.Snapshot, li
 
 	fmt.Fprintf(out, "source: %s\n", transport.CleanText(source))
 	fmt.Fprintf(out, "collected_at: %s\n", snapshot.CollectedAt.Format(time.RFC3339))
+	if filterSummary := snapshot.Filter.Summary(); filterSummary != "" {
+		fmt.Fprintf(out, "filters: %s\n", filterSummary)
+	}
 	fmt.Fprintf(
 		out,
 		"queue_jobs: running_cpu=%d running_gpu=%d pending_cpu=%d pending_gpu=%d other=%d total=%d\n",
@@ -333,10 +342,27 @@ func writeSnapshotJSON(out io.Writer, source string, snapshot slurm.Snapshot, li
 		})
 	}
 
+	var filters *filtersJSON
+	if !snapshot.Filter.Empty() {
+		parts := snapshot.Filter.Partitions
+		if parts == nil {
+			parts = []string{}
+		}
+		usrs := snapshot.Filter.Users
+		if usrs == nil {
+			usrs = []string{}
+		}
+		filters = &filtersJSON{
+			Partitions: parts,
+			Users:      usrs,
+		}
+	}
+
 	payload := snapshotJSON{
 		SchemaVersion: snapshotJSONSchemaVersion,
 		Source:        transport.CleanText(source),
 		CollectedAt:   snapshot.CollectedAt.Format(time.RFC3339),
+		Filters:       filters,
 		QueueJobs: queueJobsJSON{
 			RunningCPU: snapshot.Queue.RunningCPUJobs,
 			RunningGPU: snapshot.Queue.RunningGPUJobs,

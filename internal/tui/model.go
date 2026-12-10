@@ -16,16 +16,18 @@ import (
 )
 
 type Options struct {
-	Source  string
-	Compact bool
-	NoColor bool
-	Updates <-chan monitor.Update
+	Source        string
+	FilterSummary string
+	Compact       bool
+	NoColor       bool
+	Updates       <-chan monitor.Update
 }
 
 type Model struct {
-	source  string
-	compact bool
-	updates <-chan monitor.Update
+	source        string
+	filterSummary string
+	compact       bool
+	updates       <-chan monitor.Update
 
 	width  int
 	height int
@@ -85,12 +87,13 @@ const (
 
 func NewModel(opts Options) Model {
 	return Model{
-		source:  opts.Source,
-		compact: opts.Compact,
-		updates: opts.Updates,
-		now:     time.Now(),
-		state:   monitor.StateReconnecting,
-		styles:  defaultStyles(opts.NoColor),
+		source:        opts.Source,
+		filterSummary: transport.CleanText(opts.FilterSummary),
+		compact:       opts.Compact,
+		updates:       opts.Updates,
+		now:           time.Now(),
+		state:         monitor.StateReconnecting,
+		styles:        defaultStyles(opts.NoColor),
 	}
 }
 
@@ -210,16 +213,34 @@ func (m Model) renderHeader(now time.Time) string {
 
 	title := m.styles.title.Render("SLURM MONITOR")
 	source := m.styles.value.Render(transport.CleanText(m.source))
+	filter := ""
+	if m.filterSummary != "" {
+		filter = m.styles.dim.Render("[" + m.filterSummary + "]")
+	}
 	clock := m.styles.dim.Render(now.Format("15:04:05"))
 	age := m.styles.dim.Render(ageText)
 	right := statusChip.Render(statusText)
 	left := title
-	for _, candidate := range []string{
-		title + "  " + source + "  " + age + "  " + clock,
-		title + "  " + age + "  " + clock,
-		title + "  " + age,
-		title,
-	} {
+	var candidates []string
+	if filter != "" {
+		candidates = []string{
+			title + "  " + source + "  " + filter + "  " + age + "  " + clock,
+			title + "  " + filter + "  " + age + "  " + clock,
+			title + "  " + source + "  " + age + "  " + clock,
+			title + "  " + filter + "  " + age,
+			title + "  " + age + "  " + clock,
+			title + "  " + age,
+			title,
+		}
+	} else {
+		candidates = []string{
+			title + "  " + source + "  " + age + "  " + clock,
+			title + "  " + age + "  " + clock,
+			title + "  " + age,
+			title,
+		}
+	}
+	for _, candidate := range candidates {
 		if lipgloss.Width(candidate)+1+lipgloss.Width(right) <= m.width {
 			left = candidate
 			break

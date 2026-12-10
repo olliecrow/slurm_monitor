@@ -30,15 +30,21 @@ type probeFailureState struct {
 type Collector struct {
 	transport                transport.Transport
 	commandTimeout           time.Duration
+	filter                   ScopeFilter
 	pendingGPUCountByJobRoot map[string]int
 	pendingGPUProbeFailed    map[string]probeFailureState
 	probeCollectSeq          uint64
 }
 
 func NewCollector(t transport.Transport, commandTimeout time.Duration) *Collector {
+	return NewCollectorWithFilter(t, commandTimeout, ScopeFilter{})
+}
+
+func NewCollectorWithFilter(t transport.Transport, commandTimeout time.Duration, filter ScopeFilter) *Collector {
 	return &Collector{
 		transport:                t,
 		commandTimeout:           commandTimeout,
+		filter:                   filter.Clone(),
 		pendingGPUCountByJobRoot: make(map[string]int),
 		pendingGPUProbeFailed:    make(map[string]probeFailureState),
 	}
@@ -53,14 +59,14 @@ func (c *Collector) Collect(ctx context.Context) (Snapshot, error) {
 	if err != nil {
 		return Snapshot{}, err
 	}
-	available, err := parseAvailableResources(nodesRaw)
+	available, err := parseAvailableResourcesFiltered(nodesRaw, c.filter)
 	if err != nil {
 		return Snapshot{}, fmt.Errorf("parse available resources: %w", err)
 	}
 	probeCtx, cancelProbes := context.WithTimeout(ctx, c.commandTimeout)
 	c.fillPendingGPURequestCache(probeCtx, queueRaw)
 	cancelProbes()
-	queueData, err := parseQueueLines(queueRaw, c.pendingGPUCountByJobRoot)
+	queueData, err := parseQueueLinesFiltered(queueRaw, c.pendingGPUCountByJobRoot, c.filter)
 	if err != nil {
 		return Snapshot{}, fmt.Errorf("parse queue: %w", err)
 	}
@@ -72,6 +78,7 @@ func (c *Collector) Collect(ctx context.Context) (Snapshot, error) {
 		Users:          queueData.Users,
 		PendingReasons: queueData.PendingReasons,
 		Jobs:           queueData.Jobs,
+		Filter:         c.filter.Clone(),
 		CollectedAt:    time.Now(),
 	}, nil
 }
@@ -110,7 +117,7 @@ func (c *Collector) fillPendingGPURequestCache(ctx context.Context, queueRaw str
 	}
 	c.probeCollectSeq++
 
-	roots := extractPendingJobRoots(queueRaw)
+	roots := extractPendingJobRootsFiltered(queueRaw, c.filter)
 	active := make(map[string]struct{}, len(roots))
 	for _, root := range roots {
 		active[root] = struct{}{}
@@ -256,6 +263,10 @@ func parseBatchedJobProbes(raw string, requested []string) map[string]jobProbeRe
 }
 
 func extractPendingJobRoots(queueRaw string) []string {
+	return extractPendingJobRootsFiltered(queueRaw, ScopeFilter{})
+}
+
+func extractPendingJobRootsFiltered(queueRaw string, filter ScopeFilter) []string {
 	set := make(map[string]struct{})
 	for line := range strings.SplitSeq(queueRaw, "\n") {
 		line = strings.TrimSpace(line)
@@ -266,15 +277,26 @@ func extractPendingJobRoots(queueRaw string) []string {
 		if fieldCount < 8 {
 			continue
 		}
-		state := strings.ToUpper(strings.TrimSpace(parts[1]))
+		state := strings.ToUpper(strings.TrimSpace(transport.CleanText(parts[1])))
 		if !strings.Contains(state, "PENDING") {
 			continue
 		}
-		tresAlloc := strings.TrimSpace(parts[6])
+		user := strings.TrimSpace(transport.CleanText(parts[2]))
+		if user == "" {
+			user = "<unknown>"
+		}
+		partition := strings.TrimSpace(transport.CleanText(parts[3]))
+		if partition == "" {
+			partition = "<unknown>"
+		}
+		if !filter.MatchQueueRow(partition, user) {
+			continue
+		}
+		tresAlloc := strings.TrimSpace(transport.CleanText(parts[6]))
 		if tresAlloc != "" && !strings.EqualFold(tresAlloc, "N/A") {
 			continue
 		}
-		root := rootJobID(parts[0])
+		root := rootJobID(transport.CleanText(parts[0]))
 		if root == "" {
 			continue
 		}

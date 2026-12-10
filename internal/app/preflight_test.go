@@ -313,3 +313,21 @@ func TestRunDoctorAndDryRunSanitizeDisplayedPathsAndSource(t *testing.T) {
 		t.Fatalf("expected sanitized target in dry-run output:\n%s", dryRunOut.String())
 	}
 }
+
+func TestRunDryRunIncludesFilterSummary(t *testing.T) {
+	cfg := config.Config{
+		Mode:           config.ModeLocal,
+		Refresh:        5 * time.Second,
+		ConnectTimeout: 10 * time.Second,
+		CommandTimeout: 15 * time.Second,
+		Partitions:     []string{"gpu", "highmem"},
+		Users:          []string{"alice"},
+	}
+	var out strings.Builder
+	if err := RunDryRun(cfg, &out); err != nil {
+		t.Fatalf("RunDryRun failed: %v", err)
+	}
+	if !strings.Contains(out.String(), "filters: partition=gpu,highmem user=alice\n") {
+		t.Fatalf("expected filter summary in dry-run output:\n%s", out.String())
+	}
+}

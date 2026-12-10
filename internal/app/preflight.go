@@ -205,7 +205,11 @@ func RunDryRun(cfg config.Config, out io.Writer) error {
 		fmt.Fprintf(out, "limit: %s\n", limitText)
 	}
 	fmt.Fprintf(out, "compact: %t\n", cfg.Compact)
-	fmt.Fprintf(out, "no-color: %t\n\n", cfg.NoColor)
+	fmt.Fprintf(out, "no-color: %t\n", cfg.NoColor)
+	if filterSummary := scopeFilterFromConfig(cfg).Summary(); filterSummary != "" {
+		fmt.Fprintf(out, "filters: %s\n", filterSummary)
+	}
+	fmt.Fprintln(out)
 
 	fmt.Fprintln(out, "planned sequence:")
 	fmt.Fprintln(out, "1. Parse flags and build the configured transport.")

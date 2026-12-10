@@ -581,3 +581,44 @@ func TestFormatMemMB(t *testing.T) {
 		t.Fatalf("formatMemMB(2T)=%q", got)
 	}
 }
+
+func TestOnceOutputIncludesActiveFilterSummary(t *testing.T) {
+	snap := makeLargeSnapshot(2)
+	snap.Filter = slurm.ScopeFilter{
+		Partitions: []string{"gpu"},
+		Users:      []string{"alice"},
+	}
+
+	var textBuf bytes.Buffer
+	writeSnapshotText(&textBuf, "local", snap, defaultOnceTextLimit)
+	if !strings.Contains(textBuf.String(), "filters: partition=gpu user=alice\n") {
+		t.Fatalf("expected filters line in text output, got:\n%s", textBuf.String())
+	}
+
+	var jsonBuf bytes.Buffer
+	if err := writeSnapshotJSON(&jsonBuf, "local", snap, 0); err != nil {
+		t.Fatalf("writeSnapshotJSON failed: %v", err)
+	}
+	var decoded snapshotJSON
+	if err := json.Unmarshal(jsonBuf.Bytes(), &decoded); err != nil {
+		t.Fatalf("invalid JSON: %v", err)
+	}
+	if decoded.Filters == nil || strings.Join(decoded.Filters.Partitions, ",") != "gpu" || strings.Join(decoded.Filters.Users, ",") != "alice" {
+		t.Fatalf("unexpected filters in JSON: %+v", decoded.Filters)
+	}
+
+	// Unfiltered snapshot omits filters line/field.
+	snap.Filter = slurm.ScopeFilter{}
+	textBuf.Reset()
+	writeSnapshotText(&textBuf, "local", snap, defaultOnceTextLimit)
+	if strings.Contains(textBuf.String(), "filters:") {
+		t.Fatalf("unexpected filters line for unfiltered snapshot:\n%s", textBuf.String())
+	}
+	jsonBuf.Reset()
+	if err := writeSnapshotJSON(&jsonBuf, "local", snap, 0); err != nil {
+		t.Fatalf("writeSnapshotJSON failed: %v", err)
+	}
+	if strings.Contains(jsonBuf.String(), `"filters"`) {
+		t.Fatalf("unexpected filters key for unfiltered JSON:\n%s", jsonBuf.String())
+	}
+}

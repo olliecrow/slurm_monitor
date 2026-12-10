@@ -36,6 +36,10 @@ const (
 )
 
 func parseAvailableResources(raw string) (AvailableResources, error) {
+	return parseAvailableResourcesFiltered(raw, ScopeFilter{})
+}
+
+func parseAvailableResourcesFiltered(raw string, filter ScopeFilter) (AvailableResources, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" || strings.EqualFold(trimmed, "No nodes in the system") {
 		return AvailableResources{}, nil
@@ -68,6 +72,9 @@ func parseAvailableResources(raw string) (AvailableResources, error) {
 		}
 		if cpuTotalRaw == "" || fields.cpuAlloc == "" {
 			return AvailableResources{}, fmt.Errorf("node row %d: missing CPU capacity fields", lineIndex)
+		}
+		if !filter.MatchNodePartitions(fields.partitions) {
+			continue
 		}
 
 		available.TotalNodes++
@@ -191,6 +198,10 @@ type jobSummaryKey struct {
 }
 
 func parseQueueLines(raw string, pendingGPUCountByJobRoot map[string]int) (queueData, error) {
+	return parseQueueLinesFiltered(raw, pendingGPUCountByJobRoot, ScopeFilter{})
+}
+
+func parseQueueLinesFiltered(raw string, pendingGPUCountByJobRoot map[string]int, filter ScopeFilter) (queueData, error) {
 	users := make(map[string]*UserSummary)
 	partitions := make(map[string]*PartitionSummary)
 	pendingReasons := make(map[string]*PendingReasonSummary)
@@ -227,6 +238,9 @@ func parseQueueLines(raw string, pendingGPUCountByJobRoot map[string]int) (queue
 		}
 		if partition == "" {
 			partition = "<unknown>"
+		}
+		if !filter.MatchQueueRow(partition, user) {
+			continue
 		}
 
 		rootID := rootJobID(jobID)

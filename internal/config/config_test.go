@@ -285,3 +285,34 @@ func TestParseArgsJSONAndLimitValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestParseArgsPartitionAndUserFilters(t *testing.T) {
+	cfg, err := ParseArgs([]string{"--partition", " gpu , cpu , gpu ", "--partition", "highmem", "--user", "alice, bob, alice"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if strings.Join(cfg.Partitions, ",") != "gpu,cpu,highmem" {
+		t.Fatalf("unexpected partitions: %v", cfg.Partitions)
+	}
+	if strings.Join(cfg.Users, ",") != "alice,bob" {
+		t.Fatalf("unexpected users: %v", cfg.Users)
+	}
+
+	invalid := [][]string{
+		{"--partition", ""},
+		{"--partition", "gpu,"},
+		{"--partition", ",gpu"},
+		{"--partition", "gpu, ,cpu"},
+		{"--partition", "gpu\n"},
+		{"--partition", "gpu\x1b[31m"},
+		{"--user", ""},
+		{"--user", "alice, "},
+		{"--user", "alice\t"},
+		{"--user", "alice\x00"},
+	}
+	for _, args := range invalid {
+		if _, err := ParseArgs(args); err == nil {
+			t.Errorf("ParseArgs(%v) expected error, got nil", args)
+		}
+	}
+}
