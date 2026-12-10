@@ -42,6 +42,11 @@ func Run(cfg config.Config) error {
 	if err != nil {
 		return err
 	}
+	if ssh, ok := tr.(*transport.SSHTransport); ok {
+		if notice := ssh.MultiplexingNotice(); notice != "" {
+			fmt.Fprintln(os.Stderr, notice)
+		}
+	}
 
 	rootCtx := context.Background()
 	ctx, cancel := context.WithCancel(rootCtx)

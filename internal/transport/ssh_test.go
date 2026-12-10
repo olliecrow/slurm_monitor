@@ -1,6 +1,7 @@
 package transport
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -214,8 +215,15 @@ func TestLongTempDirDisablesControlPath(t *testing.T) {
 	if !strings.Contains(tr.MultiplexingStatus(), "104") {
 		t.Fatalf("status %q", tr.MultiplexingStatus())
 	}
-	if notice := tr.multiplexingNotice(); !strings.Contains(notice, "104-byte") {
+	if notice := tr.MultiplexingNotice(); !strings.Contains(notice, "104-byte") {
 		t.Fatalf("notice %q", notice)
+	}
+	if again := tr.MultiplexingNotice(); again != "" {
+		t.Fatalf("expected second notice call to be empty, got %q", again)
+	}
+	tr2 := NewSSHTransport(SSHOptions{Target: "host.example"})
+	if notice := tr2.MultiplexingNotice(); !strings.Contains(notice, "104-byte") {
+		t.Fatalf("expected fresh instance to report notice once, got %q", notice)
 	}
 	joined := strings.Join(tr.buildSSHArgs("true"), "\n")
 	if strings.Contains(joined, "Control") {
@@ -285,5 +293,203 @@ func TestErrorUsesLastSanitizedLine(t *testing.T) {
 	}
 	if got := CleanText("a\x1b]52;c;ignored\ab\x1b[31mc\t\r\x00"); got != "abc" {
 		t.Fatalf("unsafe text: %q", got)
+	}
+}
+
+func TestCleanTextASCIIFastPathZeroAllocs(t *testing.T) {
+	input := "ssh:cluster-01 [ok] 12345 !@#$"
+	if got := CleanText(input); got != input {
+		t.Fatalf("unexpected cleaned ASCII: %q", got)
+	}
+	allocs := testing.AllocsPerRun(100, func() {
+		if CleanText(input) != input {
+			t.Fatal("mismatch")
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("expected 0 allocs for printable ASCII, got %v", allocs)
+	}
+	if got := CleanText("a\x7fb"); got != "ab" {
+		t.Fatalf("expected DEL stripped, got %q", got)
+	}
+	if got := CleanText("caf\u00e9"); got != "caf\u00e9" {
+		t.Fatalf("expected printable UTF-8 preserved, got %q", got)
+	}
+}
+
+func TestRelativeRuntimeDirFallsBack(t *testing.T) {
+	t.Setenv("XDG_RUNTIME_DIR", "relative/runtime/dir")
+	base := controlBase()
+	if !filepath.IsAbs(base) {
+		t.Fatalf("expected absolute fallback base, got %q", base)
+	}
+	if base == "relative/runtime/dir" {
+		t.Fatalf("relative XDG_RUNTIME_DIR must not be used")
+	}
+}
+
+func TestUnsafeControlPathDisablesMultiplexing(t *testing.T) {
+	cases := []struct {
+		name string
+		dir  string
+	}{
+		{name: "space", dir: "dir with space"},
+		{name: "percent", dir: "dir%h"},
+		{name: "double-quote", dir: `dir"q`},
+		{name: "single-quote", dir: "dir'q"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := filepath.Join(t.TempDir(), tc.dir)
+			if err := os.MkdirAll(root, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("XDG_RUNTIME_DIR", root)
+			tr := NewSSHTransport(SSHOptions{Target: "host.example"})
+			if tr.controlPath != "" || tr.mux != muxOffUnsafe {
+				t.Fatalf("expected muxOffUnsafe for %q, got path=%q mux=%v", tc.dir, tr.controlPath, tr.mux)
+			}
+			if notice := tr.MultiplexingNotice(); notice != "" {
+				t.Fatalf("expected empty notice for unsafe dir, got %q", notice)
+			}
+			joined := strings.Join(tr.buildSSHArgs("true"), " ")
+			if strings.Contains(joined, "ControlPath=") {
+				t.Fatalf("unexpected ControlPath in args: %s", joined)
+			}
+		})
+	}
+	for _, bad := range []string{"relative/path", "/tmp/a\nb", "/tmp/a\tb", "/tmp/a\x00b", "/tmp/a\x7fb", "/tmp/a%b", "/tmp/a\"b", "/tmp/a'b", "/tmp/a b"} {
+		if isSafeControlPath(bad) {
+			t.Fatalf("expected %q to be rejected by isSafeControlPath", bad)
+		}
+	}
+}
+
+func TestRunErrorFormatting(t *testing.T) {
+	timeoutKill := &RunError{
+		Target:   "local",
+		ExitCode: -1,
+		Timeout:  true,
+		Err:      errors.New("signal: killed"),
+	}
+	if got := timeoutKill.Error(); got != "command failed on local (timeout)" {
+		t.Fatalf("unexpected timeout error: %q", got)
+	}
+
+	signalKill := &RunError{
+		Target:   "local",
+		ExitCode: -1,
+		Timeout:  false,
+		Err:      errors.New("signal: killed"),
+	}
+	if got := signalKill.Error(); got != "command failed on local: signal: killed" {
+		t.Fatalf("unexpected signal error: %q", got)
+	}
+
+	execFail := &RunError{
+		Target:   "ssh:host",
+		ExitCode: 0,
+		Timeout:  false,
+		Err:      errors.New("executable file not found"),
+	}
+	if got := execFail.Error(); got != "command failed on ssh:host: executable file not found" {
+		t.Fatalf("unexpected exec error: %q", got)
+	}
+}
+
+func TestIsRetryableExtraArgumentsAndProxyJump(t *testing.T) {
+	nonRetryable := []string{
+		"command-line line 0: Extra arguments at end of line",
+		"jump@bastion.example.org: Permission denied (publickey).\nkex_exchange_identification: Connection closed by remote host\nConnection closed by UNKNOWN port 65535",
+		"Host key verification failed.\nbanner exchange: Connection to UNKNOWN port 65535: Broken pipe",
+		"ssh: Could not resolve hostname bad-jump.invalid: Name or service not known\nkex_exchange_identification: Connection closed by remote host",
+		"WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!\nConnection closed by UNKNOWN port 65535",
+	}
+	for _, stderr := range nonRetryable {
+		if IsRetryable(&RunError{Stderr: stderr, ExitCode: 255}) {
+			t.Fatalf("expected non-retryable for %q", stderr)
+		}
+	}
+
+	retryable := []string{
+		"ssh: Could not resolve hostname jump.example: Temporary failure in name resolution\nkex_exchange_identification: Connection closed by remote host\nConnection closed by UNKNOWN port 65535",
+		"kex_exchange_identification: Connection closed by remote host\nConnection closed by UNKNOWN port 65535",
+		"banner exchange: Connection to UNKNOWN port 65535: Broken pipe",
+	}
+	for _, stderr := range retryable {
+		if !IsRetryable(&RunError{Stderr: stderr, ExitCode: 255}) {
+			t.Fatalf("expected retryable for %q", stderr)
+		}
+	}
+}
+
+func TestRunEvictsWedgedControlMaster(t *testing.T) {
+	useShortRuntimeDir(t)
+	binDir := t.TempDir()
+	logFile := filepath.Join(binDir, "ssh-calls.log")
+	fakeSSH := filepath.Join(binDir, "ssh")
+	script := `#!/bin/sh
+if [ "$1" = "-O" ]; then
+  printf 'RESET:%s\n' "$*" >> "$FAKE_SSH_LOG"
+  exit 0
+fi
+case "$FAKE_SSH_MODE" in
+  timeout)
+    exec sleep 5
+    ;;
+  mux_client)
+    echo "mux_client_request_session: read from master failed: Broken pipe" >&2
+    exit 255
+    ;;
+  control_socket)
+    echo "Control socket connect(/tmp/sock): Connection refused" >&2
+    exit 255
+    ;;
+  ordinary)
+    echo "squeue: invalid option" >&2
+    exit 1
+    ;;
+esac
+`
+	if err := os.WriteFile(fakeSSH, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	t.Setenv("FAKE_SSH_LOG", logFile)
+
+	tr := NewSSHTransport(SSHOptions{Target: "cluster.example"})
+	if tr.controlPath == "" {
+		t.Fatal("expected control path to be enabled")
+	}
+	wantReset := fmt.Sprintf("RESET:-O exit -S %s -- cluster.example", tr.controlPath)
+
+	for _, tc := range []struct {
+		mode      string
+		timeout   time.Duration
+		wantReset bool
+	}{
+		{mode: "timeout", timeout: 100 * time.Millisecond, wantReset: true},
+		{mode: "mux_client", timeout: 2 * time.Second, wantReset: true},
+		{mode: "control_socket", timeout: 2 * time.Second, wantReset: true},
+		{mode: "ordinary", timeout: 2 * time.Second, wantReset: false},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			_ = os.Remove(logFile)
+			t.Setenv("FAKE_SSH_MODE", tc.mode)
+			ctx, cancel := context.WithTimeout(context.Background(), tc.timeout)
+			defer cancel()
+			_, err := tr.Run(ctx, "true")
+			if err == nil {
+				t.Fatal("expected error")
+			}
+			data, _ := os.ReadFile(logFile)
+			got := strings.TrimSpace(string(data))
+			if tc.wantReset && got != wantReset {
+				t.Fatalf("expected reset %q, got %q", wantReset, got)
+			}
+			if !tc.wantReset && got != "" {
+				t.Fatalf("unexpected control master reset: %q", got)
+			}
+		})
 	}
 }
