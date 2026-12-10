@@ -2,83 +2,172 @@ package slurm
 
 import (
 	"fmt"
-	"regexp"
+	"math"
 	"strconv"
 	"strings"
 
 	"github.com/olliecrow/slurm_monitor/internal/transport"
 )
 
-var numPrefixRe = regexp.MustCompile(`^-?\d+`)
-var gpuResourceRe = regexp.MustCompile(`^(gres/)?gpu(?::([^:=,()]+))?[:=]([0-9]+)`)
+type nodeFields struct {
+	nodeName   string
+	state      string
+	cpuEfctv   string
+	cpuTot     string
+	cpuAlloc   string
+	cfgTRES    string
+	allocTRES  string
+	gres       string
+	gresUsed   string
+	partitions string
+}
+
+const (
+	seenNodeName uint16 = 1 << iota
+	seenState
+	seenCPUEfctv
+	seenCPUTot
+	seenCPUAlloc
+	seenCfgTRES
+	seenAllocTRES
+	seenGres
+	seenGresUsed
+	seenPartitions
+)
 
 func parseAvailableResources(raw string) (AvailableResources, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.EqualFold(trimmed, "No nodes in the system") {
+		return AvailableResources{}, nil
+	}
+
 	var available AvailableResources
 	seenNodes := make(map[string]struct{})
-	for lineIndex, line := range strings.Split(raw, "\n") {
+	lineIndex := 0
+	for line := range strings.SplitSeq(raw, "\n") {
+		lineIndex++
 		line = strings.TrimSpace(line)
 		if line == "" {
 			continue
 		}
-		fields := parseKVLine(line)
-		nodeName := transport.CleanText(fields["NodeName"])
+		fields := parseNodeLine(line)
+		nodeName := transport.CleanText(fields.nodeName)
 		if nodeName == "" {
-			return AvailableResources{}, fmt.Errorf("node row %d: missing NodeName", lineIndex+1)
+			return AvailableResources{}, fmt.Errorf("node row %d: missing NodeName", lineIndex)
 		}
 		if _, seen := seenNodes[nodeName]; seen {
 			continue
 		}
 		seenNodes[nodeName] = struct{}{}
-		if fields["State"] == "" {
-			return AvailableResources{}, fmt.Errorf("node row %d: missing State", lineIndex+1)
+		if fields.state == "" {
+			return AvailableResources{}, fmt.Errorf("node row %d: missing State", lineIndex)
 		}
-		cpuTotalRaw := fields["CPUEfctv"]
+		cpuTotalRaw := fields.cpuEfctv
 		if cpuTotalRaw == "" {
-			cpuTotalRaw = fields["CPUTot"]
+			cpuTotalRaw = fields.cpuTot
 		}
-		if cpuTotalRaw == "" || fields["CPUAlloc"] == "" {
-			return AvailableResources{}, fmt.Errorf("node row %d: missing CPU capacity fields", lineIndex+1)
+		if cpuTotalRaw == "" || fields.cpuAlloc == "" {
+			return AvailableResources{}, fmt.Errorf("node row %d: missing CPU capacity fields", lineIndex)
 		}
 
 		available.TotalNodes++
-		if !nodeIsSchedulable(fields["State"]) {
+		if !nodeIsSchedulable(fields.state) {
 			continue
 		}
 		available.SchedulableNodes++
-		available.CPU += max(0, parseInt(cpuTotalRaw)-parseInt(fields["CPUAlloc"]))
+		available.CPU += max(0, parseInt(cpuTotalRaw)-parseInt(fields.cpuAlloc))
 
-		gpuTotalRaw := fields["CfgTRES"]
-		if parseGPUCount(gpuTotalRaw) == 0 {
-			gpuTotalRaw = fields["Gres"]
+		gpuTotal := parseGPUCount(fields.cfgTRES)
+		if gpuTotal == 0 {
+			gpuTotal = parseGPUCount(fields.gres)
 		}
-		gpuAllocRaw := fields["AllocTRES"]
-		if parseGPUCount(gpuAllocRaw) == 0 {
-			gpuAllocRaw = fields["GresUsed"]
+		gpuAlloc := parseGPUCount(fields.allocTRES)
+		if gpuAlloc == 0 {
+			gpuAlloc = parseGPUCount(fields.gresUsed)
 		}
-		available.GPU += max(0, parseGPUCount(gpuTotalRaw)-parseGPUCount(gpuAllocRaw))
+		available.GPU += max(0, gpuTotal-gpuAlloc)
 	}
 	return available, nil
 }
 
-func parseKVLine(line string) map[string]string {
-	out := make(map[string]string)
+// parseNodeLine scans a single-line scontrol node record into a stack struct,
+// keeping only the first occurrence of each key so free-form Reason= or Comment=
+// tokens later in the line cannot overwrite earlier node fields.
+func parseNodeLine(line string) nodeFields {
+	var f nodeFields
+	var seen uint16
 	for token := range strings.FieldsSeq(line) {
-		parts := strings.SplitN(token, "=", 2)
-		if len(parts) == 2 {
-			out[parts[0]] = parts[1]
+		key, val, ok := strings.Cut(token, "=")
+		if !ok {
+			continue
+		}
+		switch key {
+		case "NodeName":
+			if seen&seenNodeName == 0 {
+				seen |= seenNodeName
+				f.nodeName = val
+			}
+		case "State":
+			if seen&seenState == 0 {
+				seen |= seenState
+				f.state = val
+			}
+		case "CPUEfctv":
+			if seen&seenCPUEfctv == 0 {
+				seen |= seenCPUEfctv
+				f.cpuEfctv = val
+			}
+		case "CPUTot":
+			if seen&seenCPUTot == 0 {
+				seen |= seenCPUTot
+				f.cpuTot = val
+			}
+		case "CPUAlloc":
+			if seen&seenCPUAlloc == 0 {
+				seen |= seenCPUAlloc
+				f.cpuAlloc = val
+			}
+		case "CfgTRES":
+			if seen&seenCfgTRES == 0 {
+				seen |= seenCfgTRES
+				f.cfgTRES = val
+			}
+		case "AllocTRES":
+			if seen&seenAllocTRES == 0 {
+				seen |= seenAllocTRES
+				f.allocTRES = val
+			}
+		case "Gres":
+			if seen&seenGres == 0 {
+				seen |= seenGres
+				f.gres = val
+			}
+		case "GresUsed":
+			if seen&seenGresUsed == 0 {
+				seen |= seenGresUsed
+				f.gresUsed = val
+			}
+		case "Partitions":
+			if seen&seenPartitions == 0 {
+				seen |= seenPartitions
+				f.partitions = val
+			}
 		}
 	}
-	return out
+	return f
 }
 
 func nodeIsSchedulable(rawState string) bool {
 	state := strings.ToUpper(strings.TrimSpace(rawState))
-	parts := strings.Split(state, "+")
-	if parts[0] != "IDLE" && parts[0] != "MIXED" {
+	base, rest, hasFlags := strings.Cut(state, "+")
+	if base != "IDLE" && base != "MIXED" {
 		return false
 	}
-	for _, flag := range parts[1:] {
-		if flag != "DYNAMIC" && flag != "DYNAMIC_NORM" {
+	if !hasFlags {
+		return true
+	}
+	for flag := range strings.SplitSeq(rest, "+") {
+		if flag != "DYNAMIC" && flag != "DYNAMIC_NORM" && flag != "CLOUD" {
 			return false
 		}
 	}
@@ -102,21 +191,22 @@ type jobSummaryKey struct {
 }
 
 func parseQueueLines(raw string, pendingGPUCountByJobRoot map[string]int) (queueData, error) {
-	lines := strings.Split(raw, "\n")
 	users := make(map[string]*UserSummary)
 	partitions := make(map[string]*PartitionSummary)
 	pendingReasons := make(map[string]*PendingReasonSummary)
 	jobs := make(map[jobSummaryKey]*JobSummary)
 	var queue QueueSummary
 
-	for lineIndex, line := range lines {
+	lineIndex := 0
+	for line := range strings.SplitSeq(raw, "\n") {
+		lineIndex++
 		line = strings.TrimSpace(line)
 		if line == "" {
 			continue
 		}
-		parts := splitQueueRow(line)
-		if len(parts) < 8 {
-			return queueData{}, fmt.Errorf("queue row %d: expected 8 fields, got %d", lineIndex+1, len(parts))
+		parts, fieldCount := splitQueueRow(line)
+		if fieldCount < 8 {
+			return queueData{}, fmt.Errorf("queue row %d: expected 8 fields, got %d", lineIndex, fieldCount)
 		}
 		for i := range parts {
 			parts[i] = transport.CleanText(parts[i])
@@ -125,7 +215,7 @@ func parseQueueLines(raw string, pendingGPUCountByJobRoot map[string]int) (queue
 		state := strings.ToUpper(strings.TrimSpace(parts[1]))
 		user := strings.TrimSpace(parts[2])
 		partition := strings.TrimSpace(parts[3])
-		cpuReq := parseInt(strings.TrimSpace(parts[4]))
+		cpuReq := max(0, parseInt(strings.TrimSpace(parts[4])))
 		memReq := strings.TrimSpace(parts[5])
 		gresReq := strings.TrimSpace(parts[6])
 		reason := strings.TrimSpace(parts[7])
@@ -139,13 +229,7 @@ func parseQueueLines(raw string, pendingGPUCountByJobRoot map[string]int) (queue
 			partition = "<unknown>"
 		}
 
-		if _, ok := users[user]; !ok {
-			users[user] = &UserSummary{User: user}
-		}
-		if _, ok := partitions[partition]; !ok {
-			partitions[partition] = &PartitionSummary{Name: partition}
-		}
-
+		rootID := rootJobID(jobID)
 		stateClass := classifyQueueState(state)
 		gpuReq := parseGPUCount(gresReq)
 		isGPUJob := gpuReq > 0
@@ -156,7 +240,7 @@ func parseQueueLines(raw string, pendingGPUCountByJobRoot map[string]int) (queue
 			}
 			memReqMB = parseMemRequestMB(memReq, cpuReq)
 			if !isGPUJob {
-				if fallbackGPUCount := pendingGPUCountByJobRoot[rootJobID(jobID)]; fallbackGPUCount > 0 {
+				if fallbackGPUCount := pendingGPUCountByJobRoot[rootID]; fallbackGPUCount > 0 {
 					isGPUJob = true
 					gpuReq = fallbackGPUCount
 				}
@@ -166,7 +250,13 @@ func parseQueueLines(raw string, pendingGPUCountByJobRoot map[string]int) (queue
 		}
 
 		addQueueItem(&queue, stateClass, cpuReq, gpuReq, isGPUJob)
-		addQueueItem(&partitions[partition].Queue, stateClass, cpuReq, gpuReq, isGPUJob)
+		partSummary := partitions[partition]
+		if partSummary == nil {
+			partSummary = &PartitionSummary{Name: partition}
+			partitions[partition] = partSummary
+		}
+		addQueueItem(&partSummary.Queue, stateClass, cpuReq, gpuReq, isGPUJob)
+
 		if stateClass == "pending" {
 			reasonSummary := pendingReasons[reason]
 			if reasonSummary == nil {
@@ -180,25 +270,35 @@ func parseQueueLines(raw string, pendingGPUCountByJobRoot map[string]int) (queue
 
 		switch stateClass {
 		case "running":
-			users[user].RunningCPU += cpuReq
-			users[user].RunningGPU += gpuReq
+			u := users[user]
+			if u == nil {
+				u = &UserSummary{User: user}
+				users[user] = u
+			}
+			u.RunningCPU += cpuReq
+			u.RunningGPU += gpuReq
 			if isGPUJob {
-				users[user].RunningGPUJobs++
+				u.RunningGPUJobs++
 			} else {
-				users[user].RunningCPUJobs++
+				u.RunningCPUJobs++
 			}
 		case "pending":
-			if isGPUJob {
-				users[user].PendingGPUJobs++
-			} else {
-				users[user].PendingCPUJobs++
+			u := users[user]
+			if u == nil {
+				u = &UserSummary{User: user}
+				users[user] = u
 			}
-			users[user].PendingCPU += cpuReq
-			users[user].PendingMemMB += memReqMB
-			users[user].PendingGPU += gpuReq
+			if isGPUJob {
+				u.PendingGPUJobs++
+			} else {
+				u.PendingCPUJobs++
+			}
+			u.PendingCPU += cpuReq
+			u.PendingMemMB += memReqMB
+			u.PendingGPU += gpuReq
 		}
 		jobKey := jobSummaryKey{
-			jobID:     rootJobID(jobID),
+			jobID:     rootID,
 			user:      user,
 			partition: partition,
 			state:     state,
@@ -226,6 +326,10 @@ func parseQueueLines(raw string, pendingGPUCountByJobRoot map[string]int) (queue
 	}
 	outPartitions := make([]PartitionSummary, 0, len(partitions))
 	for _, partition := range partitions {
+		q := partition.Queue
+		if q.RunningCPUJobs == 0 && q.RunningGPUJobs == 0 && q.PendingCPUJobs == 0 && q.PendingGPUJobs == 0 {
+			continue
+		}
 		outPartitions = append(outPartitions, *partition)
 	}
 	outJobs := make([]JobSummary, 0, len(jobs))
@@ -269,10 +373,21 @@ func addQueueItem(queue *QueueSummary, stateClass string, cpu, gpu int, isGPUJob
 	}
 }
 
-func splitQueueRow(line string) []string {
+func splitQueueRow(line string) ([8]string, int) {
+	var fields [8]string
 	line = strings.TrimSpace(line)
 	line = strings.TrimSuffix(line, "|")
-	return strings.SplitN(line, "|", 8)
+	for i := range 7 {
+		idx := strings.IndexByte(line, '|')
+		if idx < 0 {
+			fields[i] = line
+			return fields, i + 1
+		}
+		fields[i] = line[:idx]
+		line = line[idx+1:]
+	}
+	fields[7] = line
+	return fields, 8
 }
 
 func rootJobID(jobID string) string {
@@ -286,7 +401,7 @@ func rootJobID(jobID string) string {
 	if idx := strings.IndexByte(jobID, '.'); idx > 0 {
 		jobID = jobID[:idx]
 	}
-	return jobID
+	return strings.TrimSpace(jobID)
 }
 
 func classifyQueueState(state string) string {
@@ -308,15 +423,40 @@ func parseInt(v string) int {
 	if v == "" {
 		return 0
 	}
-	match := numPrefixRe.FindString(v)
-	if match == "" {
+	i := 0
+	if v[0] == '-' {
+		i = 1
+	}
+	start := i
+	for i < len(v) && v[i] >= '0' && v[i] <= '9' {
+		i++
+	}
+	if i == start {
 		return 0
 	}
-	n, err := strconv.Atoi(match)
+	n, err := strconv.Atoi(v[:i])
 	if err != nil {
 		return 0
 	}
 	return n
+}
+
+func parseUnsignedInt(s string) (int, bool) {
+	if s == "" {
+		return 0, false
+	}
+	n := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		if n > (math.MaxInt-int(c-'0'))/10 {
+			return 0, false
+		}
+		n = n*10 + int(c-'0')
+	}
+	return n, true
 }
 
 func parseGPUCount(tres string) int {
@@ -327,13 +467,11 @@ func parseGPUCount(tres string) int {
 	typedTotal := 0
 	hasGeneric := false
 	for part := range strings.SplitSeq(tres, ",") {
-		part = strings.TrimSpace(part)
-		matches := gpuResourceRe.FindStringSubmatch(part)
-		if len(matches) != 4 {
+		count, typed, ok := parseGPUToken(part)
+		if !ok {
 			continue
 		}
-		count := parseInt(matches[3])
-		if matches[2] != "" {
+		if typed {
 			typedTotal += count
 			continue
 		}
@@ -346,8 +484,45 @@ func parseGPUCount(tres string) int {
 	return typedTotal
 }
 
+func parseGPUToken(part string) (count int, typed bool, ok bool) {
+	rest := strings.TrimSpace(part)
+	if strings.HasPrefix(rest, "gres/") {
+		rest = rest[len("gres/"):]
+	}
+	if !strings.HasPrefix(rest, "gpu") {
+		return 0, false, false
+	}
+	rest = rest[len("gpu"):]
+	if len(rest) == 0 || (rest[0] != ':' && rest[0] != '=') {
+		return 0, false, false
+	}
+	if idx := strings.IndexByte(rest, '('); idx >= 0 {
+		rest = rest[:idx]
+	}
+	sepIdx := strings.LastIndexAny(rest, ":=")
+	if sepIdx < 0 {
+		return 0, false, false
+	}
+	if sepIdx > 0 {
+		if rest[0] != ':' {
+			return 0, false, false
+		}
+		typeSpec := rest[1:sepIdx]
+		if typeSpec == "" || strings.IndexByte(typeSpec, '=') >= 0 {
+			return 0, false, false
+		}
+		typed = true
+	}
+	count, ok = parseUnsignedInt(rest[sepIdx+1:])
+	if !ok {
+		return 0, false, false
+	}
+	return count, typed, true
+}
+
 func parseMemRequestMB(raw string, cpuCount int) int {
-	if raw == "" || raw == "N/A" {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || strings.EqualFold(raw, "N/A") {
 		return 0
 	}
 	// Slurm appends c/n for per-CPU/per-node memory requests.
@@ -364,26 +539,63 @@ func parseMemRequestMB(raw string, cpuCount int) int {
 	}
 	last = numPart[len(numPart)-1]
 	switch last {
-	case 'K', 'k', 'M', 'm', 'G', 'g', 'T', 't':
+	case 'K', 'k', 'M', 'm', 'G', 'g', 'T', 't', 'P', 'p':
 		unit = last
 		numPart = numPart[:len(numPart)-1]
 	}
-	value := parseInt(numPart)
-	var megabytes int
+	value, ok := parseNonNegativeFloat(numPart)
+	if !ok || value <= 0 {
+		return 0
+	}
+	var megabytes float64
 	switch unit {
 	case 'K', 'k':
 		megabytes = value / 1024
-	case 'M', 'm':
+	case 'M', 'm', 0:
 		megabytes = value
 	case 'G', 'g':
 		megabytes = value * 1024
 	case 'T', 't':
 		megabytes = value * 1024 * 1024
-	default:
-		megabytes = value
+	case 'P', 'p':
+		megabytes = value * 1024 * 1024 * 1024
 	}
 	if perCPU && cpuCount > 0 {
-		return megabytes * cpuCount
+		megabytes *= float64(cpuCount)
 	}
-	return megabytes
+	if math.IsNaN(megabytes) || math.IsInf(megabytes, 0) || megabytes <= 0 {
+		return 0
+	}
+	if megabytes >= float64(math.MaxInt) {
+		return math.MaxInt
+	}
+	return int(megabytes)
+}
+
+func parseNonNegativeFloat(s string) (float64, bool) {
+	if s == "" {
+		return 0, false
+	}
+	seenDigit := false
+	seenDot := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= '0' && c <= '9' {
+			seenDigit = true
+			continue
+		}
+		if c == '.' && !seenDot {
+			seenDot = true
+			continue
+		}
+		return 0, false
+	}
+	if !seenDigit {
+		return 0, false
+	}
+	val, err := strconv.ParseFloat(s, 64)
+	if err != nil || math.IsNaN(val) || math.IsInf(val, 0) || val < 0 {
+		return 0, false
+	}
+	return val, true
 }

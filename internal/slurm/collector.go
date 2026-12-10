@@ -138,8 +138,8 @@ func extractPendingJobRoots(queueRaw string) []string {
 		if line == "" {
 			continue
 		}
-		parts := splitQueueRow(line)
-		if len(parts) < 8 {
+		parts, fieldCount := splitQueueRow(line)
+		if fieldCount < 8 {
 			continue
 		}
 		state := strings.ToUpper(strings.TrimSpace(parts[1]))
@@ -178,7 +178,6 @@ func extractReqTRES(raw string) string {
 }
 
 func isNumericJobID(id string) bool {
-	id = strings.TrimSpace(id)
 	if id == "" {
 		return false
 	}
