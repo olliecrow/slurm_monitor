@@ -4,8 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"math/rand"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -24,7 +28,27 @@ type missingSlurmCommandsError struct {
 }
 
 func (e *missingSlurmCommandsError) Error() string {
-	return fmt.Sprintf("missing required Slurm commands on %s: %s", e.source, e.missing)
+	return fmt.Sprintf("missing required Slurm commands on %s: %s", transport.CleanText(e.source), transport.CleanText(e.missing))
+}
+
+type monitorDeps struct {
+	buildTransport func(config.Config) (transport.Transport, error)
+	runTUI         func(tui.Model) error
+	stdout         io.Writer
+	stderr         io.Writer
+}
+
+func defaultMonitorDeps() monitorDeps {
+	return monitorDeps{
+		buildTransport: buildTransport,
+		runTUI: func(model tui.Model) error {
+			prog := tea.NewProgram(model, tea.WithAltScreen())
+			_, err := prog.Run()
+			return err
+		},
+		stdout: os.Stdout,
+		stderr: os.Stderr,
+	}
 }
 
 func Run(cfg config.Config) error {
@@ -34,51 +58,100 @@ func Run(cfg config.Config) error {
 	case config.CommandDryRun:
 		return RunDryRun(cfg, os.Stdout)
 	case config.CommandMonitor:
+		return runMonitorWithDeps(cfg, defaultMonitorDeps())
 	default:
 		return fmt.Errorf("unsupported command: %s", cfg.Command)
 	}
+}
 
-	tr, err := buildTransport(cfg)
+func runMonitorWithDeps(cfg config.Config, deps monitorDeps) error {
+	if deps.buildTransport == nil {
+		deps.buildTransport = buildTransport
+	}
+	if deps.runTUI == nil {
+		deps.runTUI = defaultMonitorDeps().runTUI
+	}
+	if deps.stdout == nil {
+		deps.stdout = os.Stdout
+	}
+	if deps.stderr == nil {
+		deps.stderr = os.Stderr
+	}
+
+	tr, err := deps.buildTransport(cfg)
 	if err != nil {
 		return err
 	}
+	if ssh, ok := tr.(*transport.SSHTransport); ok {
+		if notice := ssh.MultiplexingNotice(); notice != "" {
+			fmt.Fprintln(deps.stderr, transport.CleanText(notice))
+		}
+	}
 
-	rootCtx := context.Background()
-	ctx, cancel := context.WithCancel(rootCtx)
+	var (
+		runCtx context.Context
+		cancel context.CancelFunc
+	)
 	if cfg.Duration > 0 {
-		ctx, cancel = context.WithTimeout(rootCtx, cfg.Duration)
+		runCtx, cancel = context.WithTimeout(context.Background(), cfg.Duration)
+	} else {
+		runCtx, cancel = context.WithCancel(context.Background())
 	}
 	defer cancel()
 
-	if err := awaitSlurmAvailability(ctx, tr, cfg.CommandTimeout); err != nil {
-		if monitorDurationExpired(cfg, ctx) {
+	sigCtx, stopSignals := signal.NotifyContext(runCtx, os.Interrupt, syscall.SIGTERM)
+
+	source := transport.CleanText(tr.Describe())
+	filter := scopeFilterFromConfig(cfg)
+	collector := slurm.NewCollectorWithFilter(tr, cfg.CommandTimeout, filter)
+	if cfg.Once {
+		defer stopSignals()
+		if err := checkSlurmAvailability(sigCtx, tr, cfg.CommandTimeout); err != nil {
+			return err
+		}
+		return runOnceWithConfig(sigCtx, collector, source, cfg, deps.stdout)
+	}
+
+	err = awaitSlurmAvailability(sigCtx, tr, cfg.CommandTimeout)
+	stopSignals()
+	if err != nil {
+		if monitorDurationExpired(cfg, runCtx) {
 			return nil
 		}
 		return err
 	}
 
-	collector := slurm.NewCollector(tr, cfg.CommandTimeout)
-	if cfg.Once {
-		return runOnce(ctx, collector, tr.Describe())
-	}
-
+	refreshCh := make(chan struct{}, 1)
 	updates := make(chan monitor.Update, 8)
 	loop := monitor.NewLoop(collector, cfg.Refresh)
-	go loop.Run(ctx, updates)
+	loop.RefreshCh = refreshCh
+	loopDone := make(chan struct{})
+	go func() {
+		defer close(loopDone)
+		loop.Run(runCtx, updates)
+	}()
 
 	model := tui.NewModel(tui.Options{
-		Source:  tr.Describe(),
-		Compact: cfg.Compact,
-		NoColor: cfg.NoColor,
-		Updates: updates,
+		Source:        source,
+		FilterSummary: filter.Summary(),
+		Compact:       cfg.Compact,
+		NoColor:       cfg.NoColor,
+		Refresh:       cfg.Refresh,
+		RefreshCh:     refreshCh,
+		Updates:       updates,
 	})
 
-	prog := tea.NewProgram(model, tea.WithAltScreen())
-	if _, err := prog.Run(); err != nil {
-		return err
-	}
+	runErr := deps.runTUI(model)
+	cancel()
+	<-loopDone
+	return runErr
+}
 
-	return nil
+func scopeFilterFromConfig(cfg config.Config) slurm.ScopeFilter {
+	return slurm.ScopeFilter{
+		Partitions: cfg.Partitions,
+		Users:      cfg.Users,
+	}
 }
 
 func monitorDurationExpired(cfg config.Config, ctx context.Context) bool {
@@ -111,6 +184,7 @@ func checkSlurmAvailability(ctx context.Context, tr transport.Transport, timeout
 
 	res, err := tr.Run(checkCtx, checkCmd)
 	if err != nil {
+		source := transport.CleanText(tr.Describe())
 		var runErr *transport.RunError
 		if errors.As(err, &runErr) && runErr.ExitCode == 7 {
 			missing := ""
@@ -121,17 +195,17 @@ func checkSlurmAvailability(ctx context.Context, tr transport.Transport, timeout
 				}
 			}
 			if missing == "" {
-				return fmt.Errorf("Slurm capability check failed without a missing-command list on %s: %w", tr.Describe(), err)
+				return fmt.Errorf("Slurm capability check failed without a missing-command list on %s: %w", source, err)
 			}
 			return &missingSlurmCommandsError{
-				source:  tr.Describe(),
+				source:  source,
 				missing: missing,
 			}
 		}
 		if errors.As(err, &runErr) && runErr.Timeout {
-			return fmt.Errorf("Slurm capability check timed out on %s; consider increasing --command-timeout: %w", tr.Describe(), err)
+			return fmt.Errorf("Slurm capability check timed out on %s; consider increasing --command-timeout: %w", source, err)
 		}
-		return fmt.Errorf("failed Slurm capability check on %s: %w", tr.Describe(), err)
+		return fmt.Errorf("failed Slurm capability check on %s: %w", source, err)
 	}
 	return nil
 }
@@ -154,7 +228,8 @@ func awaitSlurmAvailabilityWithBackoff(
 		maxDelay = baseDelay
 	}
 
-	delay := baseDelay
+	rng := rand.New(rand.NewSource(time.Now().UnixNano()))
+	attempt := 0
 	for {
 		err := checkSlurmAvailability(ctx, tr, timeout)
 		if err == nil {
@@ -170,11 +245,14 @@ func awaitSlurmAvailabilityWithBackoff(
 			return err
 		}
 
+		attempt++
+		delay := monitor.BackoffDelay(attempt, baseDelay, maxDelay, rng)
+
 		fmt.Fprintf(
 			os.Stderr,
-			"slurm-monitor: transient preflight failure on %s: %v; retrying in %s (Ctrl+C to stop)\n",
-			tr.Describe(),
-			err,
+			"slurm-monitor: transient preflight failure on %s: %s; retrying in %s (Ctrl+C to stop)\n",
+			transport.CleanText(tr.Describe()),
+			transport.CleanText(err.Error()),
 			delay,
 		)
 
@@ -184,11 +262,6 @@ func awaitSlurmAvailabilityWithBackoff(
 			timer.Stop()
 			return ctx.Err()
 		case <-timer.C:
-		}
-
-		delay *= 2
-		if delay > maxDelay {
-			delay = maxDelay
 		}
 	}
 }
@@ -201,142 +274,20 @@ func isMissingSlurmCommandError(err error) bool {
 	return errors.As(err, &missingErr)
 }
 
-func runOnce(ctx context.Context, collector *slurm.Collector, source string) error {
-	collectCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-	defer cancel()
+func runOnce(ctx context.Context, collector *slurm.Collector, source string, out io.Writer) error {
+	return runOnceWithConfig(ctx, collector, source, config.Config{Once: true}, out)
+}
 
-	snapshot, err := collector.Collect(collectCtx)
+func runOnceWithConfig(ctx context.Context, collector *slurm.Collector, source string, cfg config.Config, out io.Writer) error {
+	snapshot, err := collector.Collect(ctx)
 	if err != nil {
 		return err
 	}
 
-	fmt.Fprintf(os.Stdout, "source: %s\n", source)
-	fmt.Fprintf(os.Stdout, "collected_at: %s\n", snapshot.CollectedAt.Format(time.RFC3339))
-	fmt.Fprintf(
-		os.Stdout,
-		"queue_jobs: running_cpu=%d running_gpu=%d pending_cpu=%d pending_gpu=%d other=%d total=%d\n",
-		snapshot.Queue.RunningCPUJobs,
-		snapshot.Queue.RunningGPUJobs,
-		snapshot.Queue.PendingCPUJobs,
-		snapshot.Queue.PendingGPUJobs,
-		snapshot.Queue.Other,
-		snapshot.Queue.TotalJobs(),
-	)
-	fmt.Fprintf(
-		os.Stdout,
-		"queue_resources: running_cpu=%d running_gpu=%d pending_cpu=%d pending_gpu=%d\n",
-		snapshot.Queue.ResourceLoad.RunningCPU,
-		snapshot.Queue.ResourceLoad.RunningGPU,
-		snapshot.Queue.ResourceLoad.PendingCPU,
-		snapshot.Queue.ResourceLoad.PendingGPU,
-	)
-	fmt.Fprintf(
-		os.Stdout,
-		"available_resources: cpu=%d gpu=%d schedulable_nodes=%d total_nodes=%d\n",
-		snapshot.Available.CPU,
-		snapshot.Available.GPU,
-		snapshot.Available.SchedulableNodes,
-		snapshot.Available.TotalNodes,
-	)
-
-	partitions := append([]slurm.PartitionSummary(nil), snapshot.Partitions...)
-	slurm.SortPartitionsForDisplay(partitions)
-	totalPartitions := len(partitions)
-	if len(partitions) > 10 {
-		partitions = partitions[:10]
+	limit := resolveOnceLimit(cfg)
+	if cfg.JSON {
+		return writeSnapshotJSON(out, source, snapshot, limit)
 	}
-	fmt.Fprintf(os.Stdout, "partitions: shown=%d total=%d\n", len(partitions), totalPartitions)
-	for _, partition := range partitions {
-		q := partition.Queue
-		fmt.Fprintf(
-			os.Stdout,
-			"  - %s running_cpu_jobs=%d running_gpu_jobs=%d pending_cpu_jobs=%d pending_gpu_jobs=%d other=%d running_cpu=%d running_gpu=%d pending_cpu=%d pending_gpu=%d\n",
-			partition.Name,
-			q.RunningCPUJobs,
-			q.RunningGPUJobs,
-			q.PendingCPUJobs,
-			q.PendingGPUJobs,
-			q.Other,
-			q.ResourceLoad.RunningCPU,
-			q.ResourceLoad.RunningGPU,
-			q.ResourceLoad.PendingCPU,
-			q.ResourceLoad.PendingGPU,
-		)
-	}
-
-	users := append([]slurm.UserSummary(nil), snapshot.Users...)
-	slurm.SortUsersForDisplay(users)
-	totalUsers := len(users)
-	if len(users) > 10 {
-		users = users[:10]
-	}
-	fmt.Fprintf(os.Stdout, "users: shown=%d total=%d\n", len(users), totalUsers)
-	for _, user := range users {
-		fmt.Fprintf(
-			os.Stdout,
-			"  - %s running_cpu=%d running_gpu=%d running_cpu_jobs=%d running_gpu_jobs=%d pending_cpu_jobs=%d pending_gpu_jobs=%d pending_cpu=%d pending_gpu=%d pending_mem=%s\n",
-			user.User,
-			user.RunningCPU,
-			user.RunningGPU,
-			user.RunningCPUJobs,
-			user.RunningGPUJobs,
-			user.PendingCPUJobs,
-			user.PendingGPUJobs,
-			user.PendingCPU,
-			user.PendingGPU,
-			formatMemMB(user.PendingMemMB),
-		)
-	}
-
-	pendingReasons := append([]slurm.PendingReasonSummary(nil), snapshot.PendingReasons...)
-	slurm.SortPendingReasonsForDisplay(pendingReasons)
-	totalPendingReasons := len(pendingReasons)
-	if len(pendingReasons) > 10 {
-		pendingReasons = pendingReasons[:10]
-	}
-	fmt.Fprintf(os.Stdout, "pending_reasons: shown=%d total=%d\n", len(pendingReasons), totalPendingReasons)
-	for _, reason := range pendingReasons {
-		fmt.Fprintf(
-			os.Stdout,
-			"  - reason=%q tasks=%d cpu=%d gpu=%d\n",
-			reason.Reason,
-			reason.Tasks,
-			reason.CPU,
-			reason.GPU,
-		)
-	}
-
-	jobs := append([]slurm.JobSummary(nil), snapshot.Jobs...)
-	slurm.SortJobsForDisplay(jobs)
-	totalJobs := len(jobs)
-	if len(jobs) > 10 {
-		jobs = jobs[:10]
-	}
-	fmt.Fprintf(os.Stdout, "jobs: shown=%d total=%d grouping=root+user+partition+state+pending_reason\n", len(jobs), totalJobs)
-	for _, job := range jobs {
-		fmt.Fprintf(
-			os.Stdout,
-			"  - %s user=%s partition=%s state=%s reason=%q tasks=%d cpu=%d gpu=%d\n",
-			job.JobID,
-			job.User,
-			job.Partition,
-			job.State,
-			job.Reason,
-			job.Tasks,
-			job.CPU,
-			job.GPU,
-		)
-	}
-
+	writeSnapshotText(out, source, snapshot, limit)
 	return nil
-}
-
-func formatMemMB(value int) string {
-	if value >= 1024*1024 {
-		return fmt.Sprintf("%.1fT", float64(value)/1024.0/1024.0)
-	}
-	if value >= 1024 {
-		return fmt.Sprintf("%.1fG", float64(value)/1024.0)
-	}
-	return fmt.Sprintf("%dM", value)
 }

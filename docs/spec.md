@@ -36,12 +36,14 @@ The tool runs until the operator stops it or its configured duration expires. It
   - local mode; requires Slurm CLI available locally.
 - `slurm-monitor <ssh-target>`
   - remote mode; `<ssh-target>` supports SSH config alias or `user@host`.
-- `slurm-monitor doctor [<ssh-target>]`
-  - runs non-mutating preflight checks and exits with pass/fail status.
-- `slurm-monitor dry-run [<ssh-target>]`
+- `slurm-monitor doctor [flags] [<ssh-target>]`
+  - runs non-mutating preflight checks (tooling, key permissions, timeout ratio warning, Slurm availability, and one bounded snapshot smoke check) and exits with pass/fail status. Supports `--json`.
+- `slurm-monitor dry-run [flags] [<ssh-target>]`
   - prints planned execution order and exits without running commands.
 - `slurm-monitor completion [bash|zsh]`
-  - prints shell completion script output and exits.
+  - prints shell completion script output (dynamically derived from registered flags, with file and SSH host completion) and exits.
+- `slurm-monitor --version`
+  - prints version information from Go build metadata (fallback `slurm-monitor dev`) and exits `0`.
 - `slurm-monitor --help` (or `-h`)
   - prints a self-contained usage guide with mode behavior, retry semantics, auth model, flags, and examples.
 
@@ -59,8 +61,13 @@ The tool runs until the operator stops it or its configured duration expires. It
 - `--port <int>`: optional SSH port override.
 - `--no-color`: disable colored UI output.
 - `--compact`: compact layout for small terminal dimensions.
-- `--once`: collect one snapshot and print a text summary with queue job and resource totals, current CPU/GPU availability, and top partition, user, pending-reason, and grouped-job rows.
+- `--partition <list>`: comma-separated client-side partition filter (nodes matched on `Partitions=` stripping trailing `*`; queue rows and pending GPU probes matched strictly client-side without modifying remote commands).
+- `--user <list>`: comma-separated client-side user filter (queue rows and pending GPU probes matched strictly client-side without modifying remote commands).
+- `--once`: single-shot mode; runs one preflight and one snapshot pass (no startup retry, no hardcoded 2-minute timeout cap) and prints queue job and resource totals, current CPU/GPU availability, and sorted partition, user, pending-reason, and grouped-job lists.
+- `--json`: emit structured schema v1 JSON output (allowed with `--once` and `doctor` only; rejected for live TUI and `dry-run`).
+- `--limit <int>`: maximum rows per section in `--once` output (`0` = unlimited; default `10` for text, unlimited for JSON; requires `--once` and must be `>= 0`).
 - `--duration <duration>`: optional clean auto-exit timer for TUI runs, including while transient startup preflight retries are active.
+- `--version`: print version string and exit `0`.
 
 ## Startup behavior
 
@@ -84,19 +91,20 @@ Slurm controller, communication, and standby failures, and temporary DNS failure
   - missing required Slurm commands in selected context
   - invalid CLI argument combinations
   - permanent SSH/auth/configuration/shell-contract failures
-- Transient startup failures (SSH/network/timeouts) are retried automatically with backoff.
+- Transient startup failures (SSH/network/timeouts) in live monitor mode are retried automatically with bounded jittered exponential backoff; `--once` fails fast on a single attempt.
 - Retry behavior is unbounded by default and continues until operator quit; when `--duration` is set, retries stop at the configured deadline.
 - Runtime poll failures keep the last good snapshot visible.
-  - transient transport failures continue retrying with staleness and retry markers.
-  - permanent transport/parser-contract failures stop retrying and leave the UI disconnected until operator quit.
+  - transient transport failures continue retrying with staleness `(stale)`, failure count `#N`, and retry markers.
+  - permanent transport/parser-contract failures stop retrying and leave the UI disconnected with a permanent-failure footer hint until operator quit.
 
 ## Helper command behavior
 
 ### `doctor`
 - Runs one preflight pass and exits.
 - Never enters the TUI loop.
-- Checks required local tooling and selected-mode Slurm capability.
-- Exits non-zero when any check fails.
+- Checks required local tooling, SSH config/identity readability, strict identity file permissions (`0600` or `0400`), tight remote timeout ratios (`2*connect-timeout > command-timeout`, emitted as `[warn]` while keeping `PASS`), selected-mode Slurm capability, and one bounded read-only snapshot smoke check.
+- Supports `--json` for structured `schema_version: 1` diagnostics (`mode`, `target`, `result`, `checks`).
+- Exits non-zero when any check fails (warnings still pass).
 
 ### `dry-run`
 - Prints resolved mode, target, runtime options, and planned stage order.
@@ -176,8 +184,14 @@ Per grouped-job fields:
 - Full-screen layout.
 - Dynamic resize handling for width/height changes.
 - Live updates without requiring restart.
-- Non-interactive display: no in-app controls or navigation; monitor-only rendering.
-- Header includes a heartbeat clock and update age.
+- Strictly read-only view controls (no job mutation or cluster control):
+  - `q` or `Ctrl+C` exits and restores the terminal.
+  - `r` triggers an immediate refresh poll.
+  - `p` or `Space` pauses or resumes display updates (buffering newer snapshots until unpaused).
+  - `c` toggles compact / expanded layout.
+  - `?` toggles and `Esc` closes a viewport-bounded help and status legend overlay.
+- Responsive footer lists active controls (`q quit · r refresh · p pause · c compact · ? help`) and narrows gracefully down to `q to exit` (or permanent-failure notice when disconnected).
+- Header includes a heartbeat clock, optional active filter summary (dropped gracefully on narrow widths), update age with `(stale)` marker when behind, and failure count `#N` during retries.
 - Header includes a status spinner so refresh/liveness is visible even when metrics are stable.
 - When the header is narrow, it removes lower-priority fields as complete units instead of cutting labels or values mid-word.
 - Body renders one content-height framed dashboard with queue, partition, user, and pending-reason sections. The frame uses balanced horizontal padding, and unused terminal height stays blank outside it above the pinned footer.

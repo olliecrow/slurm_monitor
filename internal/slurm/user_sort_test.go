@@ -21,3 +21,26 @@ func TestSortUsersForDisplay(t *testing.T) {
 		t.Fatalf("expected bob ahead of a pending-only user by running CPU allocation, got %s", users[2].User)
 	}
 }
+
+func TestSortUsersForDisplayTieBreakers(t *testing.T) {
+	users := []UserSummary{
+		{User: "z-mem", RunningGPU: 2, RunningCPU: 8, RunningCPUJobs: 1, PendingGPU: 1, PendingCPU: 4, PendingGPUJobs: 1, PendingCPUJobs: 1, PendingMemMB: 100},
+		{User: "a-mem", RunningGPU: 2, RunningCPU: 8, RunningCPUJobs: 1, PendingGPU: 1, PendingCPU: 4, PendingGPUJobs: 1, PendingCPUJobs: 1, PendingMemMB: 100},
+		{User: "more-mem", RunningGPU: 2, RunningCPU: 8, RunningCPUJobs: 1, PendingGPU: 1, PendingCPU: 4, PendingGPUJobs: 1, PendingCPUJobs: 1, PendingMemMB: 200},
+		{User: "more-pgpu-jobs", RunningGPU: 2, RunningCPU: 8, RunningCPUJobs: 1, PendingGPU: 1, PendingCPU: 4, PendingGPUJobs: 2, PendingCPUJobs: 0, PendingMemMB: 50},
+		{User: "more-pjobs", RunningGPU: 2, RunningCPU: 8, RunningCPUJobs: 1, PendingGPU: 1, PendingCPU: 4, PendingGPUJobs: 2, PendingCPUJobs: 1, PendingMemMB: 50},
+		{User: "more-pcpu", RunningGPU: 2, RunningCPU: 8, RunningCPUJobs: 1, PendingGPU: 1, PendingCPU: 8},
+		{User: "more-pgpu", RunningGPU: 2, RunningCPU: 8, RunningCPUJobs: 1, PendingGPU: 2},
+		{User: "more-rjobs", RunningGPU: 2, RunningCPU: 8, RunningCPUJobs: 2, RunningGPUJobs: 1},
+	}
+	if users[len(users)-1].RunningJobs() != 3 {
+		t.Fatalf("unexpected RunningJobs=%d", users[len(users)-1].RunningJobs())
+	}
+	SortUsersForDisplay(users)
+	want := []string{"more-rjobs", "more-pgpu", "more-pcpu", "more-pjobs", "more-pgpu-jobs", "more-mem", "a-mem", "z-mem"}
+	for i, w := range want {
+		if users[i].User != w {
+			t.Fatalf("position %d: got %s want %s", i, users[i].User, w)
+		}
+	}
+}

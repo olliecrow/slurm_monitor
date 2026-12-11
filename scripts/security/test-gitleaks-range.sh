@@ -3,7 +3,7 @@ set -euo pipefail
 repo_root="$(git rev-parse --show-toplevel)"
 wrapper="${1:-$repo_root/scripts/security/gitleaks-range.sh}"
 root="$(mktemp -d)"
-trap 'rm -r -- "$root"' EXIT
+trap 'rm -rf -- "$root"' EXIT
 mkdir "$root/repo" "$root/bin"
 git -C "$root/repo" init -q -b main
 git -C "$root/repo" config commit.gpgsign false

@@ -8,7 +8,7 @@ push_check="${checks}/check-push-range.sh"
 fixture_value="abc123456789XYZ"
 root="$(mktemp -d)"
 log="${root}/log.txt"
-trap 'rm -r -- "${root}"' EXIT
+trap 'rm -rf -- "${root}"' EXIT
 
 if ! command -v gitleaks >/dev/null 2>&1; then
   echo "gitleaks is required" >&2

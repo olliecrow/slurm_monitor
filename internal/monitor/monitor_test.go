@@ -309,3 +309,150 @@ func TestLoopIgnoresEarlierDNSNoise(t *testing.T) {
 		t.Fatalf("permanent last line must stop retries, got %v", states)
 	}
 }
+
+func TestBackoffDelayClampsNonPositiveInputs(t *testing.T) {
+	rng := rand.New(rand.NewSource(42))
+	if d := BackoffDelay(1, 0, 0, rng); d < defaultBaseBackoff || d > defaultMaxBackoff {
+		t.Fatalf("expected non-positive base/max to clamp into [%v, %v], got %v", defaultBaseBackoff, defaultMaxBackoff, d)
+	}
+	if d := BackoffDelay(0, -5*time.Second, -1*time.Second, nil); d < defaultBaseBackoff || d > defaultMaxBackoff {
+		t.Fatalf("expected negative base/max to clamp into [%v, %v], got %v", defaultBaseBackoff, defaultMaxBackoff, d)
+	}
+	if d := BackoffDelay(2, 5*time.Millisecond, 2*time.Millisecond, rng); d != 5*time.Millisecond {
+		t.Fatalf("expected maxDelay < base to clamp to base (5ms), got %v", d)
+	}
+}
+
+func TestLoopClampsNonPositiveSettingsWithoutBusySpin(t *testing.T) {
+	sc := &scriptedCollector{
+		steps: []collectStep{
+			{snapshot: slurm.Snapshot{CollectedAt: time.Now()}},
+			{err: &transport.RunError{Stderr: "Connection timed out", ExitCode: 255, Err: errors.New("exit status 255")}},
+		},
+	}
+	loop := &Loop{
+		Collector:        sc,
+		Refresh:          0,
+		BaseBackoff:      -1 * time.Second,
+		MaxBackoff:       0,
+		FailureThreshold: 0,
+		Rand:             rand.New(rand.NewSource(1)),
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+	updates := make(chan Update, 16)
+	go loop.Run(ctx, updates)
+
+	count := 0
+	for range updates {
+		count++
+	}
+	if count != 1 {
+		t.Fatalf("expected clamped default refresh to avoid busy-spin (1 update in 40ms), got %d", count)
+	}
+}
+
+func TestLoopRefreshChWakesRefreshAndBackoffAndPreservesConsecutiveFailures(t *testing.T) {
+	now := time.Now()
+	retryableErr := &transport.RunError{Stderr: "Connection timed out", ExitCode: 255, Err: errors.New("exit status 255")}
+	sc := &scriptedCollector{
+		steps: []collectStep{
+			{snapshot: slurm.Snapshot{CollectedAt: now}},
+			{err: retryableErr},
+			{err: retryableErr},
+			{snapshot: slurm.Snapshot{CollectedAt: now.Add(time.Second)}},
+		},
+	}
+
+	refreshCh := make(chan struct{}, 4)
+	loop := &Loop{
+		Collector:        sc,
+		Refresh:          10 * time.Second,
+		BaseBackoff:      10 * time.Second,
+		MaxBackoff:       30 * time.Second,
+		FailureThreshold: 2,
+		Rand:             rand.New(rand.NewSource(1)),
+		RefreshCh:        refreshCh,
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	updates := make(chan Update, 8)
+	go loop.Run(ctx, updates)
+
+	readUpdate := func() Update {
+		t.Helper()
+		select {
+		case u, ok := <-updates:
+			if !ok {
+				t.Fatal("updates channel closed unexpectedly")
+			}
+			return u
+		case <-ctx.Done():
+			t.Fatal("timed out waiting for update")
+			return Update{}
+		}
+	}
+
+	// Step 1: initial connected snapshot.
+	u1 := readUpdate()
+	if u1.State != StateConnected || u1.ConsecutiveFailures != 0 || u1.PollDuration < 0 {
+		t.Fatalf("unexpected u1: %+v", u1)
+	}
+
+	// Wake normal 10s refresh wait immediately.
+	refreshCh <- struct{}{}
+	u2 := readUpdate()
+	if u2.State != StateReconnecting || u2.ConsecutiveFailures != 1 {
+		t.Fatalf("expected reconnecting with 1 failure, got %+v", u2)
+	}
+
+	// Wake 10s backoff wait immediately; ConsecutiveFailures must increment (not reset).
+	refreshCh <- struct{}{}
+	u3 := readUpdate()
+	if u3.State != StateDisconnectedRecovering || u3.ConsecutiveFailures != 2 {
+		t.Fatalf("expected disconnected-recovering with 2 consecutive failures, got %+v", u3)
+	}
+
+	// Wake backoff wait again; recovery resets ConsecutiveFailures to 0.
+	refreshCh <- struct{}{}
+	u4 := readUpdate()
+	if u4.State != StateConnected || u4.ConsecutiveFailures != 0 {
+		t.Fatalf("expected connected recovery resetting failures to 0, got %+v", u4)
+	}
+
+	cancel()
+	for range updates {
+	}
+}
+
+func TestLoopDefaultsAndClosedRefreshChannel(t *testing.T) {
+	loop := NewLoop(&fakeCollector{}, 0)
+	if loop.Refresh != defaultRefresh {
+		t.Fatalf("expected default refresh %v, got %v", defaultRefresh, loop.Refresh)
+	}
+	base, maxDelay := (&Loop{BaseBackoff: 0, MaxBackoff: 0}).normalizedBackoff()
+	if base != defaultBaseBackoff || maxDelay != defaultMaxBackoff {
+		t.Fatalf("unexpected default backoff bounds: %v, %v", base, maxDelay)
+	}
+	base, maxDelay = (&Loop{BaseBackoff: 5 * time.Second, MaxBackoff: 1 * time.Second}).normalizedBackoff()
+	if base != 5*time.Second || maxDelay != 5*time.Second {
+		t.Fatalf("expected maxDelay clamped to base, got %v, %v", base, maxDelay)
+	}
+
+	closedRefresh := make(chan struct{})
+	close(closedRefresh)
+	if !waitOrRefresh(context.Background(), 5*time.Millisecond, closedRefresh) {
+		t.Fatal("expected waitOrRefresh with closed refresh channel to wait for timer and return true")
+	}
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if waitOrRefresh(canceledCtx, time.Second, closedRefresh) {
+		t.Fatal("expected canceled waitOrRefresh to return false")
+	}
+	if sendUpdate(canceledCtx, make(chan Update), Update{}) {
+		t.Fatal("expected canceled sendUpdate to return false")
+	}
+}

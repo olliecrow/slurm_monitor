@@ -197,3 +197,166 @@ func TestInterspersedFlagsAndTargetValidation(t *testing.T) {
 		t.Fatal("home paths not resolved")
 	}
 }
+
+func TestParseArgsRejectsEmptyPositionalTarget(t *testing.T) {
+	cases := [][]string{
+		{""},
+		{"--", ""},
+		{"doctor", ""},
+		{"dry-run", ""},
+		{"--once", ""},
+	}
+	for _, args := range cases {
+		cfg, err := ParseArgs(args)
+		if err == nil {
+			t.Fatalf("expected error for empty target %q, got mode=%s target=%q", args, cfg.Mode, cfg.Target)
+		}
+	}
+}
+
+func TestParseArgsRejectsControlCharsInSSHPaths(t *testing.T) {
+	badPaths := []string{
+		"/tmp/cfg\n",
+		"/tmp/cfg\r",
+		"/tmp/cfg\x1b[31m",
+		"/tmp/cfg\x00",
+		"/tmp/cfg\x7f",
+		"/tmp/cfg\t",
+		"~/cfg\n",
+		"~/a\x1b/..",
+	}
+	for _, bad := range badPaths {
+		if _, err := ParseArgs([]string{"host", "--ssh-config", bad}); err == nil {
+			t.Errorf("expected --ssh-config %q to be rejected", bad)
+		}
+		if _, err := ParseArgs([]string{"host", "--identity-file", bad}); err == nil {
+			t.Errorf("expected --identity-file %q to be rejected", bad)
+		}
+	}
+
+	cfg, err := ParseArgs([]string{"host", "--ssh-config", "/tmp/my config", "--identity-file", "/tmp/my key"})
+	if err != nil {
+		t.Fatalf("expected ordinary spaces in SSH paths to be accepted, got %v", err)
+	}
+	if cfg.SSHConfig != "/tmp/my config" || cfg.IdentityFile != "/tmp/my key" {
+		t.Fatalf("unexpected paths: config=%q identity=%q", cfg.SSHConfig, cfg.IdentityFile)
+	}
+}
+
+func TestParseArgsJSONAndLimitValidation(t *testing.T) {
+	valid := []struct {
+		args     []string
+		wantJSON bool
+		wantLim  int
+		wantSet  bool
+	}{
+		{args: []string{"--once", "--json"}, wantJSON: true, wantLim: 0, wantSet: false},
+		{args: []string{"--once", "--json", "--limit", "5"}, wantJSON: true, wantLim: 5, wantSet: true},
+		{args: []string{"--once", "--json", "--limit=0"}, wantJSON: true, wantLim: 0, wantSet: true},
+		{args: []string{"--once", "--limit", "25", "cluster_alias"}, wantJSON: false, wantLim: 25, wantSet: true},
+		{args: []string{"doctor", "--json", "cluster_alias"}, wantJSON: true, wantLim: 0, wantSet: false},
+		{args: []string{"dry-run", "--once", "--limit", "5"}, wantJSON: false, wantLim: 5, wantSet: true},
+	}
+	for _, tc := range valid {
+		cfg, err := ParseArgs(tc.args)
+		if err != nil {
+			t.Fatalf("ParseArgs(%v) unexpected error: %v", tc.args, err)
+		}
+		if cfg.JSON != tc.wantJSON || cfg.Limit != tc.wantLim || cfg.LimitSet != tc.wantSet {
+			t.Fatalf("ParseArgs(%v) got json=%t limit=%d limitSet=%t, want %t %d %t",
+				tc.args, cfg.JSON, cfg.Limit, cfg.LimitSet, tc.wantJSON, tc.wantLim, tc.wantSet)
+		}
+	}
+
+	invalid := [][]string{
+		{"--json"},
+		{"--json", "cluster_alias"},
+		{"dry-run", "--json"},
+		{"dry-run", "--once", "--json"},
+		{"--limit", "5"},
+		{"--limit", "0"},
+		{"--once", "--limit", "-1"},
+		{"doctor", "--limit", "5"},
+		{"doctor", "--once", "--limit", "5"},
+	}
+	for _, args := range invalid {
+		if _, err := ParseArgs(args); err == nil {
+			t.Errorf("ParseArgs(%v) expected error, got nil", args)
+		}
+	}
+}
+
+func TestParseArgsPartitionAndUserFilters(t *testing.T) {
+	cfg, err := ParseArgs([]string{"--partition", " gpu , cpu , gpu ", "--partition", "highmem", "--user", "alice, bob, alice"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if strings.Join(cfg.Partitions, ",") != "gpu,cpu,highmem" {
+		t.Fatalf("unexpected partitions: %v", cfg.Partitions)
+	}
+	if strings.Join(cfg.Users, ",") != "alice,bob" {
+		t.Fatalf("unexpected users: %v", cfg.Users)
+	}
+
+	invalid := [][]string{
+		{"--partition", ""},
+		{"--partition", "gpu,"},
+		{"--partition", ",gpu"},
+		{"--partition", "gpu, ,cpu"},
+		{"--partition", "gpu\n"},
+		{"--partition", "gpu\x1b[31m"},
+		{"--user", ""},
+		{"--user", "alice, "},
+		{"--user", "alice\t"},
+		{"--user", "alice\x00"},
+	}
+	for _, args := range invalid {
+		if _, err := ParseArgs(args); err == nil {
+			t.Errorf("ParseArgs(%v) expected error, got nil", args)
+		}
+	}
+}
+
+func TestParseArgsVersionRequestedAndFlagNames(t *testing.T) {
+	if _, err := ParseArgs([]string{"--version"}); !errors.Is(err, ErrVersionRequested) {
+		t.Fatalf("expected ErrVersionRequested, got %v", err)
+	}
+	if _, err := ParseArgs([]string{"doctor", "--version"}); !errors.Is(err, ErrVersionRequested) {
+		t.Fatalf("expected ErrVersionRequested for doctor --version, got %v", err)
+	}
+	names := FlagNames()
+	if len(names) == 0 {
+		t.Fatal("expected non-empty FlagNames")
+	}
+	want := []string{"--refresh", "--json", "--limit", "--partition", "--user", "--version"}
+	for _, w := range want {
+		found := false
+		for _, got := range names {
+			if got == w {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("FlagNames() missing %q: %v", w, names)
+		}
+	}
+}
+
+func TestParseArgsMonitorSubcommandAndDurationBounds(t *testing.T) {
+	cfg, err := ParseArgs([]string{"monitor", "cluster_alias"})
+	if err != nil || cfg.Command != CommandMonitor || cfg.Target != "cluster_alias" {
+		t.Fatalf("unexpected monitor subcommand parse: cfg=%+v err=%v", cfg, err)
+	}
+	badArgs := [][]string{
+		{"--refresh", "0s"},
+		{"--connect-timeout", "0s"},
+		{"--command-timeout", "-1s"},
+		{"--duration", "-5s"},
+	}
+	for _, args := range badArgs {
+		if _, err := ParseArgs(args); err == nil {
+			t.Errorf("ParseArgs(%v) expected error", args)
+		}
+	}
+}

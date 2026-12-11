@@ -1001,11 +1001,23 @@ func TestViewPinsExitHintToBottomRow(t *testing.T) {
 	if len(lines) != m.height {
 		t.Fatalf("expected %d lines, got %d", m.height, len(lines))
 	}
-	if !strings.Contains(lines[len(lines)-1], "q or Ctrl+C to exit") {
-		t.Fatalf("expected exit hint on bottom row, got: %q", lines[len(lines)-1])
+	if !strings.Contains(lines[len(lines)-1], "q quit · r refresh · p pause · c compact · ? help") {
+		t.Fatalf("expected responsive controls hint on bottom row, got: %q", lines[len(lines)-1])
 	}
 	if strings.TrimSpace(lines[len(lines)-2]) != "" {
 		t.Fatalf("expected a blank row below the content-height frame, got: %q", lines[len(lines)-2])
+	}
+
+	m.width = 20
+	mediumLines := strings.Split(m.View(), "\n")
+	if !strings.Contains(mediumLines[len(mediumLines)-1], "q quit · ? help") {
+		t.Fatalf("expected medium fallback footer at width 20, got: %q", mediumLines[len(mediumLines)-1])
+	}
+
+	m.width = 14
+	narrowLines := strings.Split(m.View(), "\n")
+	if !strings.Contains(narrowLines[len(narrowLines)-1], "q to exit") {
+		t.Fatalf("expected compact fallback footer on narrow terminal, got: %q", narrowLines[len(narrowLines)-1])
 	}
 }
 
@@ -1129,5 +1141,396 @@ func TestQQuits(t *testing.T) {
 	}
 	if _, ok := cmd().(tea.QuitMsg); !ok {
 		t.Fatal("q did not quit")
+	}
+}
+
+func TestPendingReasonRowAlignsWideUnicode(t *testing.T) {
+	const tableWidth = 90
+	header := pendingReasonHeaderLine(tableWidth)
+	row := pendingReasonRowLine(slurm.PendingReasonSummary{
+		Reason: "ノード保守中 🚀 waiting",
+		Tasks:  12,
+		CPU:    48,
+		GPU:    4,
+	}, tableWidth)
+	if got, want := lipgloss.Width(row), lipgloss.Width(header); got != want {
+		t.Fatalf("wide-Unicode pending reason width mismatch: got %d want %d\nheader: %q\nrow:    %q", got, want, header, row)
+	}
+}
+
+func TestViewEmitsViewportClipMarkerOnTinyTerminals(t *testing.T) {
+	for _, height := range []int{1, 2} {
+		m := seededModel()
+		m.styles = defaultStyles(true)
+		m.width = 60
+		m.height = height
+		out := m.View()
+		assertViewportBounds(t, out, 59, height)
+		if !strings.Contains(out, viewportClipText) {
+			t.Fatalf("height=%d expected viewport clip marker %q, got:\n%q", height, viewportClipText, out)
+		}
+	}
+
+	// Height 3 with a 2-line error header also clips body above footer.
+	m := seededModel()
+	m.styles = defaultStyles(true)
+	m.width = 60
+	m.height = 3
+	m.lastError = "temporary timeout"
+	out := m.View()
+	assertViewportBounds(t, out, 59, 3)
+	lines := strings.Split(out, "\n")
+	if !strings.Contains(lines[1], viewportClipText) {
+		t.Fatalf("height=3 with error header expected clip marker above footer, got:\n%q", out)
+	}
+	if !strings.Contains(lines[2], "q quit") {
+		t.Fatalf("expected footer preserved on last row, got:\n%q", out)
+	}
+}
+
+func TestStaleAndRecoveryTelemetryRendering(t *testing.T) {
+	now := time.Date(2026, 2, 25, 10, 0, 30, 0, time.UTC)
+	m := seededModel()
+	m.styles = defaultStyles(true)
+	m.refresh = 5 * time.Second
+	m.lastSuccess = now.Add(-15 * time.Second)
+	m.now = now
+	m.width = 140
+	m.height = 24
+
+	// Connected but past 2*refresh shows (stale).
+	hdr := m.renderHeader(now)
+	if !strings.Contains(hdr, "(stale)") {
+		t.Fatalf("expected (stale) marker when age exceeds 2*refresh, got: %q", hdr)
+	}
+
+	// Reconnecting with consecutive failures shows #N and (stale).
+	m.state = monitor.StateReconnecting
+	m.consecutiveFailures = 2
+	m.nextRetry = now.Add(4 * time.Second)
+	hdr = m.renderHeader(now)
+	if !strings.Contains(hdr, "reconnecting #2") || !strings.Contains(hdr, "(stale)") {
+		t.Fatalf("expected failure count #2 and (stale), got: %q", hdr)
+	}
+
+	// Disconnected recovering shows #N.
+	m.state = monitor.StateDisconnectedRecovering
+	m.consecutiveFailures = 5
+	hdr = m.renderHeader(now)
+	if !strings.Contains(hdr, "disconnected, recovering #5") {
+		t.Fatalf("expected disconnected, recovering #5, got: %q", hdr)
+	}
+
+	// Permanent failure shows permanent failure footer hint.
+	m.state = monitor.StateDisconnected
+	m.consecutiveFailures = 1
+	out := m.View()
+	if !strings.Contains(out, "permanent failure (not retrying)") {
+		t.Fatalf("expected permanent failure footer hint, got:\n%s", out)
+	}
+}
+
+func TestHeaderFilterSummaryDegradesGracefully(t *testing.T) {
+	m := seededModel()
+	m.styles = defaultStyles(true)
+	m.filterSummary = "partition=gpu user=alice"
+	m.width = 140
+	if h := m.renderHeader(m.now); !strings.Contains(h, "[partition=gpu user=alice]") {
+		t.Fatalf("expected filter summary on wide header, got: %q", h)
+	}
+	m.width = 45
+	narrow := m.renderHeader(m.now)
+	if lipgloss.Width(narrow) > 45 || !strings.Contains(narrow, "connected") {
+		t.Fatalf("expected narrow header to drop filter cleanly and keep status, got: %q", narrow)
+	}
+}
+
+func TestHeaderPreservesFilterBadgeBeforeDroppingClock(t *testing.T) {
+	m := seededModel()
+	m.styles = defaultStyles(true)
+	m.filterSummary = "partition=gpu,debug,preempt user=alice,bob"
+
+	// At medium width (90 cols), source and clock do not fit alongside the
+	// multi-value filter badge, so source and clock drop before the filter.
+	m.width = 90
+	medium := m.renderHeader(m.now)
+	if lipgloss.Width(medium) > m.width {
+		t.Fatalf("expected medium header to fit width %d, got %d (%q)", m.width, lipgloss.Width(medium), medium)
+	}
+	for _, want := range []string{"SLURM MONITOR", "[partition=gpu,debug,preempt user=alice,bob]", "updated <1s ago", "connected"} {
+		if !strings.Contains(medium, want) {
+			t.Fatalf("expected medium header to preserve %q, got: %q", want, medium)
+		}
+	}
+	for _, omit := range []string{"ssh:cluster_alias", "10:00:00"} {
+		if strings.Contains(medium, omit) {
+			t.Fatalf("expected medium header to drop %q before dropping filter, got: %q", omit, medium)
+		}
+	}
+
+	// At tighter width (80 cols), age drops before the active filter badge.
+	m.width = 80
+	tight := m.renderHeader(m.now)
+	if lipgloss.Width(tight) > m.width {
+		t.Fatalf("expected tight header to fit width %d, got %d (%q)", m.width, lipgloss.Width(tight), tight)
+	}
+	for _, want := range []string{"SLURM MONITOR", "[partition=gpu,debug,preempt user=alice,bob]", "connected"} {
+		if !strings.Contains(tight, want) {
+			t.Fatalf("expected tight header to preserve %q, got: %q", want, tight)
+		}
+	}
+	for _, omit := range []string{"ssh:cluster_alias", "10:00:00", "updated <1s ago"} {
+		if strings.Contains(tight, omit) {
+			t.Fatalf("expected tight header to drop %q before dropping filter, got: %q", omit, tight)
+		}
+	}
+
+	// At very narrow width (45 cols), filter drops cleanly while status remains.
+	m.width = 45
+	narrow := m.renderHeader(m.now)
+	if lipgloss.Width(narrow) > m.width || !strings.Contains(narrow, "connected") {
+		t.Fatalf("expected narrow header to drop filter cleanly and keep status, got: %q", narrow)
+	}
+	if strings.Contains(narrow, "[partition=") {
+		t.Fatalf("expected very narrow header to drop filter completely, got: %q", narrow)
+	}
+}
+
+func TestReadOnlyKeybindingsAndChannelClosed(t *testing.T) {
+	refreshCh := make(chan struct{}, 1)
+	updates := make(chan monitor.Update, 2)
+	m := NewModel(Options{
+		Source:    "local",
+		NoColor:   true,
+		Refresh:   5 * time.Second,
+		RefreshCh: refreshCh,
+		Updates:   updates,
+	})
+	m.width = 100
+	m.height = 24
+
+	snap1 := sampleSnapshot()
+	next, _ := m.Update(updateMsg{update: monitor.Update{
+		Snapshot:    &snap1,
+		State:       monitor.StateConnected,
+		LastSuccess: snap1.CollectedAt,
+	}})
+	m = next.(Model)
+	if !m.snapshotSorted {
+		t.Fatal("expected snapshotSorted=true after updateMsg")
+	}
+
+	// 'r' triggers non-blocking refresh signal.
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'r'}})
+	m = next.(Model)
+	select {
+	case <-refreshCh:
+	default:
+		t.Fatal("expected 'r' key to signal refreshCh")
+	}
+
+	// 'p' pauses display; incoming snapshot is buffered in pendingSnapshot.
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'p'}})
+	m = next.(Model)
+	if !m.paused {
+		t.Fatal("expected 'p' to pause display")
+	}
+	snap2 := sampleSnapshot()
+	snap2.Queue.RunningCPUJobs = 999
+	next, _ = m.Update(updateMsg{update: monitor.Update{
+		Snapshot:    &snap2,
+		State:       monitor.StateConnected,
+		LastSuccess: snap2.CollectedAt.Add(5 * time.Second),
+	}})
+	m = next.(Model)
+	if m.snapshot.Queue.RunningCPUJobs != 14 {
+		t.Fatalf("expected paused display to remain frozen at 14, got %d", m.snapshot.Queue.RunningCPUJobs)
+	}
+	if m.pendingSnapshot == nil || m.pendingSnapshot.Queue.RunningCPUJobs != 999 {
+		t.Fatalf("expected newer snapshot buffered in pendingSnapshot")
+	}
+
+	// Space unpauses and promotes pendingSnapshot immediately.
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeySpace})
+	m = next.(Model)
+	if m.paused || m.pendingSnapshot != nil || m.snapshot.Queue.RunningCPUJobs != 999 {
+		t.Fatalf("expected unpause to promote pendingSnapshot, paused=%t pending=%v cpuJobs=%d",
+			m.paused, m.pendingSnapshot, m.snapshot.Queue.RunningCPUJobs)
+	}
+
+	// 'c' toggles compact mode.
+	beforeCompact := m.compact
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'c'}})
+	m = next.(Model)
+	if m.compact == beforeCompact {
+		t.Fatal("expected 'c' to toggle compact mode")
+	}
+
+	// '?' opens viewport-bounded help overlay; Esc closes it.
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'?'}})
+	m = next.(Model)
+	if !m.showHelp {
+		t.Fatal("expected '?' to open help overlay")
+	}
+	helpView := m.View()
+	assertViewportBounds(t, helpView, 99, 24)
+	if !strings.Contains(helpView, "Controls · read-only") || !strings.Contains(helpView, "never mutates Slurm state") {
+		t.Fatalf("expected help overlay content, got:\n%s", helpView)
+	}
+	// Tiny terminal help overlay still fits viewport bounds.
+	m.width = 40
+	m.height = 8
+	assertViewportBounds(t, m.View(), 39, 8)
+
+	next, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	m = next.(Model)
+	if m.showHelp {
+		t.Fatal("expected Esc to close help overlay")
+	}
+
+	// Ctrl+C quits.
+	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyCtrlC})
+	if cmd == nil {
+		t.Fatal("expected ctrl+c to return quit cmd")
+	}
+	if _, ok := cmd().(tea.QuitMsg); !ok {
+		t.Fatal("ctrl+c did not return QuitMsg")
+	}
+
+	// channelClosedMsg quits cleanly.
+	_, cmd = m.Update(channelClosedMsg{})
+	if cmd == nil {
+		t.Fatal("expected channelClosedMsg to return quit cmd")
+	}
+	if _, ok := cmd().(tea.QuitMsg); !ok {
+		t.Fatal("channelClosedMsg did not return QuitMsg")
+	}
+}
+
+func TestViewHandlesEmptySnapshotCleanly(t *testing.T) {
+	m := NewModel(Options{Source: "local", NoColor: true})
+	empty := slurm.Snapshot{CollectedAt: time.Date(2026, 2, 25, 10, 0, 0, 0, time.UTC)}
+	next, _ := m.Update(updateMsg{update: monitor.Update{
+		Snapshot:    &empty,
+		State:       monitor.StateConnected,
+		LastSuccess: empty.CollectedAt,
+	}})
+	m = next.(Model)
+	for _, size := range [][2]int{{120, 30}, {72, 20}} {
+		m.width = size[0]
+		m.height = size[1]
+		out := m.View()
+		assertViewportBounds(t, out, size[0]-1, size[1])
+		if !strings.Contains(out, "Queue · 0 jobs") {
+			t.Fatalf("expected empty queue summary at %dx%d, got:\n%s", size[0], size[1], out)
+		}
+	}
+}
+
+func BenchmarkViewLargeQueue(b *testing.B) {
+	now := time.Date(2026, 2, 25, 10, 0, 0, 0, time.UTC)
+	snap := slurm.Snapshot{
+		CollectedAt: now,
+		Available:   slurm.AvailableResources{CPU: 2048, GPU: 64, SchedulableNodes: 64, TotalNodes: 64},
+	}
+	for i := range 25 {
+		snap.Partitions = append(snap.Partitions, slurm.PartitionSummary{
+			Name: fmt.Sprintf("partition-%02d", i),
+			Queue: slurm.QueueSummary{
+				RunningCPUJobs: 50 + i,
+				RunningGPUJobs: 10 + i,
+				PendingCPUJobs: 20 + i,
+				PendingGPUJobs: 5 + i,
+				ResourceLoad: slurm.ResourceTotals{
+					RunningCPU: (50 + i) * 8,
+					PendingCPU: (20 + i) * 8,
+					RunningGPU: 10 + i,
+					PendingGPU: 5 + i,
+				},
+			},
+		})
+	}
+	for i := range 500 {
+		snap.Users = append(snap.Users, slurm.UserSummary{
+			User:           fmt.Sprintf("researcher-%04d", i),
+			RunningCPU:     (i%32 + 1) * 4,
+			RunningGPU:     i % 8,
+			RunningCPUJobs: i%12 + 1,
+			RunningGPUJobs: i % 4,
+			PendingCPUJobs: i % 6,
+			PendingGPUJobs: i % 3,
+			PendingCPU:     (i % 16) * 4,
+			PendingGPU:     i % 4,
+		})
+	}
+	for i := range 20 {
+		snap.PendingReasons = append(snap.PendingReasons, slurm.PendingReasonSummary{
+			Reason: fmt.Sprintf("Reason-%02d", i),
+			Tasks:  100 - i,
+			CPU:    (100 - i) * 4,
+			GPU:    i % 8,
+		})
+	}
+
+	m := NewModel(Options{Source: "ssh:cluster_alias", NoColor: true})
+	next, _ := m.Update(updateMsg{update: monitor.Update{
+		Snapshot:    &snap,
+		State:       monitor.StateConnected,
+		LastSuccess: now,
+	}})
+	m = next.(Model)
+	m.now = now
+	m.width = 160
+	m.height = 40
+
+	b.ResetTimer()
+	for b.Loop() {
+		_ = m.View()
+	}
+}
+
+func TestModelLifecycleHelpersAndFormattingEdgeCases(t *testing.T) {
+	updates := make(chan monitor.Update, 1)
+	m := NewModel(Options{Source: "local", NoColor: true, Updates: updates})
+	if m.Init() == nil {
+		t.Fatal("expected non-nil Init cmd")
+	}
+	if got := m.View(); got != "initializing..." {
+		t.Fatalf("expected initializing... before WindowSizeMsg, got %q", got)
+	}
+
+	updates <- monitor.Update{State: monitor.StateConnected}
+	msg := waitForUpdate(updates)()
+	if _, ok := msg.(updateMsg); !ok {
+		t.Fatalf("expected updateMsg, got %T", msg)
+	}
+	close(updates)
+	if _, ok := waitForUpdate(updates)().(channelClosedMsg); !ok {
+		t.Fatal("expected channelClosedMsg on closed channel")
+	}
+
+	t1 := time.Date(2026, 2, 25, 10, 0, 1, 0, time.UTC)
+	next, cmd := m.Update(tickMsg{now: t1})
+	m2 := next.(Model)
+	if cmd == nil || !m2.now.Equal(t1) || m2.pulseIndex != 1 {
+		t.Fatalf("unexpected tickMsg transition: now=%v pulse=%d cmd=%v", m2.now, m2.pulseIndex, cmd)
+	}
+
+	if got := formatCount(-12345); got != "-12,345" {
+		t.Fatalf("formatCount(-12345)=%q", got)
+	}
+	for _, tc := range []struct {
+		d    time.Duration
+		want string
+	}{
+		{-time.Second, "<1s"},
+		{500 * time.Millisecond, "<1s"},
+		{12 * time.Second, "12s"},
+		{90 * time.Second, "1m30s"},
+		{2*time.Hour + 5*time.Minute, "2h5m"},
+	} {
+		if got := humanDuration(tc.d); got != tc.want {
+			t.Errorf("humanDuration(%v)=%q want %q", tc.d, got, tc.want)
+		}
 	}
 }

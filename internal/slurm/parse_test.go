@@ -1,6 +1,7 @@
 package slurm
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -50,24 +51,28 @@ func TestParseAvailableResourcesRejectsMissingRequiredFields(t *testing.T) {
 
 func TestNodeIsSchedulable(t *testing.T) {
 	for state, want := range map[string]bool{
-		"IDLE":               true,
-		"MIXED+DYNAMIC":      true,
-		"MIXED+DYNAMIC_NORM": true,
-		"ALLOCATED":          false,
-		"IDLE*":              false,
-		"MIXED*":             false,
-		"IDLE~":              false,
-		"IDLE#":              false,
-		"IDLE!":              false,
-		"IDLE%":              false,
-		"IDLE$":              false,
-		"IDLE@":              false,
-		"IDLE^":              false,
-		"IDLE-":              false,
-		"IDLE+DRAIN":         false,
-		"MIXED+RESERVED":     false,
-		"IDLE+POWERED_DOWN":  false,
-		"UNKNOWN":            false,
+		"IDLE":                    true,
+		"IDLE+CLOUD":              true,
+		"MIXED+CLOUD":             true,
+		"MIXED+DYNAMIC":           true,
+		"MIXED+DYNAMIC_NORM":      true,
+		"MIXED+DYNAMIC+CLOUD":     true,
+		"ALLOCATED":               false,
+		"IDLE*":                   false,
+		"MIXED*":                  false,
+		"IDLE~":                   false,
+		"IDLE#":                   false,
+		"IDLE!":                   false,
+		"IDLE%":                   false,
+		"IDLE$":                   false,
+		"IDLE@":                   false,
+		"IDLE^":                   false,
+		"IDLE-":                   false,
+		"IDLE+DRAIN":              false,
+		"MIXED+RESERVED":          false,
+		"IDLE+POWERED_DOWN":       false,
+		"IDLE+CLOUD+POWERED_DOWN": false,
+		"UNKNOWN":                 false,
 	} {
 		if got := nodeIsSchedulable(state); got != want {
 			t.Fatalf("nodeIsSchedulable(%q)=%t want=%t", state, got, want)
@@ -369,5 +374,255 @@ func TestQueueStripsTerminalControls(t *testing.T) {
 	}
 	if data.Users[0].User != "alice" || data.Partitions[0].Name != "cpu" || data.Jobs[0].Reason != "Priority" {
 		t.Fatalf("unsafe parsed fields: %+v", data)
+	}
+}
+
+func TestParseAvailableResourcesIgnoresReasonAndCommentKeyOverwrites(t *testing.T) {
+	raw := strings.Join([]string{
+		"NodeName=drained-1 CPUAlloc=0 CPUEfctv=64 CPUTot=64 State=IDLE+DRAIN CfgTRES=cpu=64,gres/gpu=4 AllocTRES= Reason=NHC: stuck in State=IDLE CPUAlloc=0 Comment=State=IDLE",
+		"NodeName=idle-1 CPUAlloc=0 CPUEfctv=32 CPUTot=32 State=IDLE CfgTRES=cpu=32,gres/gpu=2 AllocTRES= Reason=AllocTRES=cpu=32,gres/gpu=2",
+	}, "\n")
+
+	got, err := parseAvailableResources(raw)
+	if err != nil {
+		t.Fatalf("expected no error, got %v", err)
+	}
+	want := AvailableResources{CPU: 32, GPU: 2, SchedulableNodes: 1, TotalNodes: 2}
+	if got != want {
+		t.Fatalf("available resources=%+v want=%+v", got, want)
+	}
+}
+
+func TestParseAvailableResourcesHandlesNoNodesInSystem(t *testing.T) {
+	for _, raw := range []string{
+		"No nodes in the system",
+		"  No nodes in the system\n",
+		"",
+	} {
+		got, err := parseAvailableResources(raw)
+		if err != nil {
+			t.Fatalf("parseAvailableResources(%q) unexpected error: %v", raw, err)
+		}
+		if got != (AvailableResources{}) {
+			t.Fatalf("parseAvailableResources(%q)=%+v want zero", raw, got)
+		}
+	}
+}
+
+func TestParseAvailableResourcesCountsCloudNodesAndMIGGres(t *testing.T) {
+	raw := strings.Join([]string{
+		"NodeName=cloud-up CPUAlloc=8 CPUEfctv=32 State=MIXED+CLOUD Gres=gpu:a100:1g.5gb:7 GresUsed=gpu:a100:1g.5gb:2(IDX:0-1)",
+		"NodeName=cloud-idle CPUAlloc=0 CPUEfctv=16 State=IDLE+CLOUD Gres=gpu:a100:2 GresUsed=gpu:a100:0(IDX:N/A)",
+		"NodeName=cloud-down CPUAlloc=0 CPUEfctv=32 State=IDLE+CLOUD+POWERED_DOWN Gres=gpu:a100:4 GresUsed=gpu:a100:0",
+	}, "\n")
+
+	got, err := parseAvailableResources(raw)
+	if err != nil {
+		t.Fatalf("expected no error, got %v", err)
+	}
+	want := AvailableResources{CPU: 40, GPU: 7, SchedulableNodes: 2, TotalNodes: 3}
+	if got != want {
+		t.Fatalf("available resources=%+v want=%+v", got, want)
+	}
+}
+
+func TestParseGPUCountMIGAndEdgeCases(t *testing.T) {
+	tests := []struct {
+		name string
+		raw  string
+		want int
+	}{
+		{name: "mig gres", raw: "gpu:a100:1g.5gb:7", want: 7},
+		{name: "mig gres used with idx", raw: "gpu:a100:1g.5gb:2(IDX:0-1)", want: 2},
+		{name: "mig gres with socket suffix", raw: "gpu:a100:1g.5gb:7(S:0)", want: 7},
+		{name: "mig tres", raw: "gres/gpu:a100:1g.5gb=7", want: 7},
+		{name: "multiple mig profiles", raw: "gpu:a100:1g.5gb:3(IDX:0-2),gpu:a100:2g.10gb:2(IDX:3,4)", want: 5},
+		{name: "mig missing count rejected", raw: "gpu:a100:1g.5gb", want: 0},
+		{name: "generic overrides typed mig", raw: "gres/gpu=4,gres/gpu:a100:1g.5gb=7", want: 4},
+		{name: "gpumem excluded", raw: "gres/gpumem:4096,gres/gpuutil:80", want: 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := parseGPUCount(tt.raw); got != tt.want {
+				t.Fatalf("parseGPUCount(%q)=%d want=%d", tt.raw, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestParseMemRequestMBFractionalPetabyteAndNegative(t *testing.T) {
+	tests := []struct {
+		raw  string
+		cpus int
+		want int
+	}{
+		{raw: "1.5G", cpus: 1, want: 1536},
+		{raw: "0.5G", cpus: 1, want: 512},
+		{raw: "1.5Gc", cpus: 4, want: 6144},
+		{raw: "2.5T", cpus: 1, want: 2621440},
+		{raw: "1P", cpus: 1, want: 1073741824},
+		{raw: "1p", cpus: 1, want: 1073741824},
+		{raw: "-10G", cpus: 1, want: 0},
+		{raw: "-500Mc", cpus: 4, want: 0},
+		{raw: "N/A", cpus: 4, want: 0},
+	}
+	for _, tt := range tests {
+		if got := parseMemRequestMB(tt.raw, tt.cpus); got != tt.want {
+			t.Fatalf("parseMemRequestMB(%q, %d)=%d want=%d", tt.raw, tt.cpus, got, tt.want)
+		}
+	}
+}
+
+func TestParseQueueLinesSkipsOtherOnlyUserAndPartitionSummariesAndClampsNegativeCPU(t *testing.T) {
+	raw := strings.Join([]string{
+		"1001|SUSPENDED|only_suspended|other_part|8|16G|cpu=8|None",
+		"1002|PREEMPTED|only_preempted|other_part|4|8G|cpu=4|None",
+		"1003|NODE_FAIL|only_nodefail|other_part|4|8G|cpu=4|None",
+		"1004|FAILED|only_failed|other_part|4|8G|cpu=4|None",
+		"1005|CANCELLED|only_cancelled|other_part|4|8G|cpu=4|None",
+		"1006|PENDING|active_user|active_part|-4|-10G|N/A|Priority",
+		"1007|SUSPENDED|active_user|active_part|2|4G|cpu=2|None",
+	}, "\n")
+
+	data, err := parseQueueLines(raw, nil)
+	if err != nil {
+		t.Fatalf("expected no error, got %v", err)
+	}
+	if data.Queue.Other != 6 {
+		t.Fatalf("expected 6 other jobs in queue summary, got %d", data.Queue.Other)
+	}
+	if len(data.Users) != 1 || data.Users[0].User != "active_user" {
+		t.Fatalf("expected only active_user in user summaries, got %+v", data.Users)
+	}
+	if data.Users[0].PendingCPU != 0 || data.Users[0].PendingMemMB != 0 {
+		t.Fatalf("expected negative cpu/mem clamped to 0, got %+v", data.Users[0])
+	}
+	if len(data.Partitions) != 1 || data.Partitions[0].Name != "active_part" {
+		t.Fatalf("expected only active_part in partition summaries, got %+v", data.Partitions)
+	}
+	if data.Partitions[0].Queue.Other != 1 {
+		t.Fatalf("expected active_part to retain its other count, got %+v", data.Partitions[0])
+	}
+}
+
+func TestRootJobIDAndNumericValidation(t *testing.T) {
+	if got := rootJobID("12345 _1"); got != "12345" {
+		t.Fatalf("rootJobID with space before underscore=%q want 12345", got)
+	}
+	if got := rootJobID("12345 .batch"); got != "12345" {
+		t.Fatalf("rootJobID with space before dot=%q want 12345", got)
+	}
+	if isNumericJobID("12345 ") || isNumericJobID(" 12345") {
+		t.Fatalf("expected isNumericJobID to reject whitespace")
+	}
+	if !isNumericJobID("12345") {
+		t.Fatalf("expected isNumericJobID to accept digits")
+	}
+
+	tests := []struct {
+		raw       string
+		wantRoot  string
+		wantValid bool
+	}{
+		{raw: "12345", wantRoot: "12345", wantValid: true},
+		{raw: "12345_3", wantRoot: "12345", wantValid: true},
+		{raw: "12345_[1-4]", wantRoot: "12345", wantValid: true},
+		{raw: "12345+0", wantRoot: "12345+0", wantValid: true},
+		{raw: "12345+1.batch", wantRoot: "12345+1", wantValid: true},
+		{raw: "12345_3+0", wantRoot: "12345+0", wantValid: true},
+		{raw: "12345_3+1", wantRoot: "12345+1", wantValid: true},
+		{raw: "12345_[1-4]+1", wantRoot: "12345+1", wantValid: true},
+		{raw: "12345_3+1.batch", wantRoot: "12345+1", wantValid: true},
+		{raw: "12345+0_3", wantRoot: "12345+0_3", wantValid: false},
+		{raw: "12345_3+abc", wantRoot: "12345+abc", wantValid: false},
+		{raw: "12345_3+", wantRoot: "12345+", wantValid: false},
+		{raw: "12345_3+1+2", wantRoot: "12345+1+2", wantValid: false},
+		{raw: "12345_3+1_2", wantRoot: "12345+1_2", wantValid: false},
+	}
+	for _, tt := range tests {
+		got := rootJobID(tt.raw)
+		if got != tt.wantRoot {
+			t.Fatalf("rootJobID(%q)=%q want=%q", tt.raw, got, tt.wantRoot)
+		}
+		if valid := isValidJobRootID(got); valid != tt.wantValid {
+			t.Fatalf("isValidJobRootID(rootJobID(%q))=%t (root=%q) want=%t", tt.raw, valid, got, tt.wantValid)
+		}
+	}
+}
+
+func TestHetJobArrayKeepsSeparateProbeRootsAndJobGroups(t *testing.T) {
+	raw := strings.Join([]string{
+		"12345_3+0|PENDING|alice|gpu|4|16G|N/A|Resources",
+		"12345_4+0|PENDING|alice|gpu|4|16G|N/A|Resources",
+		"12345_3+1|PENDING|alice|gpu|4|16G|N/A|Resources",
+		"12345_4+1|PENDING|alice|gpu|4|16G|N/A|Resources",
+	}, "\n")
+
+	roots := extractPendingJobRoots(raw)
+	if len(roots) != 2 || roots[0] != "12345+0" || roots[1] != "12345+1" {
+		t.Fatalf("expected separate pending probe roots [12345+0 12345+1], got %v", roots)
+	}
+
+	data, err := parseQueueLines(raw, map[string]int{
+		"12345+0": 2,
+		"12345+1": 0,
+	})
+	if err != nil {
+		t.Fatalf("expected no error, got %v", err)
+	}
+	if data.Queue.PendingGPUJobs != 2 || data.Queue.PendingCPUJobs != 2 || data.Queue.ResourceLoad.PendingGPU != 4 {
+		t.Fatalf("unexpected het job-array queue totals: %+v", data.Queue)
+	}
+	if len(data.Jobs) != 2 {
+		t.Fatalf("expected 2 separate grouped jobs for het components, got %d (%+v)", len(data.Jobs), data.Jobs)
+	}
+	jobsByID := make(map[string]JobSummary, len(data.Jobs))
+	for _, job := range data.Jobs {
+		jobsByID[job.JobID] = job
+	}
+	comp0, ok0 := jobsByID["12345+0"]
+	comp1, ok1 := jobsByID["12345+1"]
+	if !ok0 || !ok1 {
+		t.Fatalf("expected job groups 12345+0 and 12345+1, got %+v", jobsByID)
+	}
+	if comp0.Tasks != 2 || comp0.CPU != 8 || comp0.GPU != 4 {
+		t.Fatalf("unexpected 12345+0 group totals: %+v", comp0)
+	}
+	if comp1.Tasks != 2 || comp1.CPU != 8 || comp1.GPU != 0 {
+		t.Fatalf("unexpected 12345+1 group totals: %+v", comp1)
+	}
+}
+
+func BenchmarkParseQueueLines10k(b *testing.B) {
+	var sb strings.Builder
+	for i := range 10000 {
+		if i%2 == 0 {
+			fmt.Fprintf(&sb, "%d_%d|RUNNING|user%d|gpu|8|32G|cpu=8,mem=32G,gres/gpu:a100:1g.5gb=2|None\n", 100000+i/10, i%10, i%50)
+		} else {
+			fmt.Fprintf(&sb, "%d_%d|PENDING|user%d|cpu|4|1.5Gc|N/A|Priority\n", 200000+i/10, i%10, i%50)
+		}
+	}
+	raw := sb.String()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		if _, err := parseQueueLines(raw, nil); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkParseAvailableResources1k(b *testing.B) {
+	var sb strings.Builder
+	for i := range 1000 {
+		fmt.Fprintf(&sb, "NodeName=node-%04d Arch=x86_64 CoresPerSocket=32 CPUAlloc=%d CPUEfctv=64 CPUTot=64 State=MIXED+CLOUD Gres=gpu:a100:1g.5gb:7 GresUsed=gpu:a100:1g.5gb:2(IDX:0-1) CfgTRES=cpu=64,mem=256G AllocTRES=cpu=%d Partitions=gpu Reason=none\n", i, i%64, i%64)
+	}
+	raw := sb.String()
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		if _, err := parseAvailableResources(raw); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

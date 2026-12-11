@@ -15,6 +15,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode"
 )
 
 const (
@@ -43,9 +44,10 @@ type SSHOptions struct {
 }
 
 type SSHTransport struct {
-	opts        SSHOptions
-	controlPath string
-	mux         muxState
+	opts              SSHOptions
+	controlPath       string
+	mux               muxState
+	controlPathNotice sync.Once
 }
 
 func NewSSHTransport(opts SSHOptions) *SSHTransport {
@@ -62,21 +64,43 @@ func (t *SSHTransport) Describe() string {
 }
 
 func (t *SSHTransport) Run(ctx context.Context, command string) (RunResult, error) {
-	if notice := t.multiplexingNotice(); notice != "" {
-		controlPathNotice.Do(func() {
-			fmt.Fprintln(os.Stderr, notice)
-		})
+	res, err := run(ctx, t.Describe(), "ssh", t.buildSSHArgs(command)...)
+	if err != nil && t.controlPath != "" && shouldResetControlMaster(err) {
+		t.resetControlMaster()
 	}
-	return run(ctx, t.Describe(), "ssh", t.buildSSHArgs(command)...)
+	return res, err
 }
 
-var controlPathNotice sync.Once
-
-func (t *SSHTransport) multiplexingNotice() string {
+func (t *SSHTransport) MultiplexingNotice() string {
 	if t.mux != muxOffTooLong {
 		return ""
 	}
-	return controlPathTooLongNotice
+	var notice string
+	t.controlPathNotice.Do(func() {
+		notice = controlPathTooLongNotice
+	})
+	return notice
+}
+
+func shouldResetControlMaster(err error) bool {
+	var runErr *RunError
+	if !errors.As(err, &runErr) {
+		return false
+	}
+	if runErr.Timeout {
+		return true
+	}
+	lower := strings.ToLower(runErr.Stderr)
+	return strings.Contains(lower, "mux_client_") || strings.Contains(lower, "control socket")
+}
+
+func (t *SSHTransport) resetControlMaster() {
+	if t.controlPath == "" {
+		return
+	}
+	resetCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_, _ = run(resetCtx, t.Describe(), "ssh", "-O", "exit", "-S", t.controlPath, "--", t.opts.Target)
 }
 
 func (t *SSHTransport) buildSSHArgs(command string) []string {
@@ -126,14 +150,29 @@ func buildControlPath(opts SSHOptions) (string, muxState) {
 		return "", muxOffUnsafe
 	}
 	path := filepath.Join(root, id)
+	if !isSafeControlPath(path) {
+		return "", muxOffUnsafe
+	}
 	if len(path)+controlPathSuffix >= maxControlPath {
 		return "", muxOffTooLong
 	}
 	return path, muxOn
 }
 
+func isSafeControlPath(path string) bool {
+	if path == "" || !filepath.IsAbs(path) {
+		return false
+	}
+	for _, r := range path {
+		if unicode.IsSpace(r) || unicode.IsControl(r) || r == '"' || r == '\'' || r == '%' {
+			return false
+		}
+	}
+	return true
+}
+
 func controlBase() string {
-	if base := os.Getenv("XDG_RUNTIME_DIR"); base != "" {
+	if base := os.Getenv("XDG_RUNTIME_DIR"); base != "" && filepath.IsAbs(base) {
 		info, err := os.Stat(base)
 		if err == nil && info.IsDir() {
 			return base
@@ -144,6 +183,9 @@ func controlBase() string {
 
 func controlDir() (string, error) {
 	dir := filepath.Join(controlBase(), fmt.Sprintf("slurm-mon-%d", os.Getuid()))
+	if !isSafeControlPath(dir) {
+		return "", fmt.Errorf("unsafe SSH control directory %s", dir)
+	}
 	if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, fs.ErrExist) {
 		return "", err
 	}

@@ -61,3 +61,36 @@ func TestSortJobsForDisplayUsesReasonAsFinalTieBreaker(t *testing.T) {
 		t.Fatalf("unexpected reason tie-break order: %v", []string{jobs[0].Reason, jobs[1].Reason})
 	}
 }
+
+func TestSortTieBreakersForPartitionsReasonsAndJobs(t *testing.T) {
+	parts := []PartitionSummary{
+		{Name: "beta", Queue: QueueSummary{RunningCPUJobs: 1}},
+		{Name: "alpha", Queue: QueueSummary{RunningCPUJobs: 1}},
+	}
+	SortPartitionsForDisplay(parts)
+	if parts[0].Name != "alpha" || parts[1].Name != "beta" {
+		t.Fatalf("unexpected partition tie-break: %+v", parts)
+	}
+
+	reasons := []PendingReasonSummary{
+		{Reason: "ZReason", Tasks: 5, CPU: 10, GPU: 1},
+		{Reason: "AReason", Tasks: 5, CPU: 10, GPU: 1},
+		{Reason: "MoreTasks", Tasks: 6, CPU: 10, GPU: 1},
+	}
+	SortPendingReasonsForDisplay(reasons)
+	if reasons[0].Reason != "MoreTasks" || reasons[1].Reason != "AReason" || reasons[2].Reason != "ZReason" {
+		t.Fatalf("unexpected reason tie-break: %+v", reasons)
+	}
+
+	jobs := []JobSummary{
+		{JobID: "10", User: "bob", Partition: "gpu", State: "PENDING", Reason: "Priority", Tasks: 2, CPU: 8, GPU: 1},
+		{JobID: "10", User: "alice", Partition: "gpu", State: "PENDING", Reason: "Priority", Tasks: 2, CPU: 8, GPU: 1},
+		{JobID: "10", User: "alice", Partition: "cpu", State: "PENDING", Reason: "Priority", Tasks: 2, CPU: 8, GPU: 1},
+		{JobID: "09", User: "carol", Partition: "gpu", State: "PENDING", Reason: "Priority", Tasks: 2, CPU: 8, GPU: 1},
+		{JobID: "11", User: "dave", Partition: "gpu", State: "PENDING", Reason: "Priority", Tasks: 3, CPU: 8, GPU: 1},
+	}
+	SortJobsForDisplay(jobs)
+	if jobs[0].JobID != "11" || jobs[1].JobID != "09" || jobs[2].Partition != "cpu" || jobs[3].User != "alice" || jobs[4].User != "bob" {
+		t.Fatalf("unexpected job tie-break order: %+v", jobs)
+	}
+}
